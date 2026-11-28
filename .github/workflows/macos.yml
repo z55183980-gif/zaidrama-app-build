@@ -73,7 +73,18 @@ jobs:
         env:
           ZAIDRAMA_TEST_KEYCHAIN: '1'
         run: |
-          swift test --package-path desktop/macos > "$RUNNER_TEMP/mac-logs/tests.log" 2>&1
+          if ! swift test --package-path desktop/macos > "$RUNNER_TEMP/mac-logs/tests.log" 2>&1; then
+            echo '::error::Mac compilation or tests failed; read the encrypted diagnostics.'
+            echo '--- compiler errors ---'
+            grep -E '(^|/)[^ :]+:[0-9]+(:[0-9]+)?: (fatal )?error: |^error: ' "$RUNNER_TEMP/mac-logs/tests.log" \
+              | sed -e "s|$GITHUB_WORKSPACE/private-source/||g" -e 's|^.*/desktop/macos/|desktop/macos/|' \
+              | cut -c1-400 | sort -u | head -200 || true
+            echo '--- test failures ---'
+            grep -E "Test Case .* failed|XCTAssert|failed \(" "$RUNNER_TEMP/mac-logs/tests.log" \
+              | sed -e "s|$GITHUB_WORKSPACE/private-source/||g" \
+              | cut -c1-400 | head -100 || true
+            exit 1
+          fi
 
       - name: Build and open the packaged Intel and Apple silicon app
         working-directory: private-source
