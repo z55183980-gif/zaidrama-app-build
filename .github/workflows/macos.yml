@@ -56,6 +56,7 @@ jobs:
             /desktop/VERSION
             /ios/Package.swift
             /ios/ZaiDrama/Conversation/Markdown/
+            /ios/ZaiDrama/Shell/BrandIcon/
             /frontend/public/brand/zaidrama-ios-1024.png
 
       - name: Match the trusted source before executing it
