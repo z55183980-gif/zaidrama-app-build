@@ -12,12 +12,12 @@ run-name: macOS ${{ inputs.mode }} · ${{ inputs.source_sha }}
         description: Validate a reviewed commit or sign and notarize the current private main
         type: choice
         options: [qa, release]
+        default: qa
       runner:
         description: Hosted macOS 26 build runner
         type: choice
         default: macos-26
         options: [macos-26, macos-26-intel]
-        default: qa
 
 permissions:
   contents: read
