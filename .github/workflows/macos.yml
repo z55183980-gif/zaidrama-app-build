@@ -61,6 +61,7 @@ jobs:
             /desktop/VERSION
             /ios/Package.swift
             /ios/ZaiDrama/Conversation/Markdown/
+            /ios/ZaiDrama/Core/CrashReports/
             /ios/ZaiDrama/Shell/BrandIcon/
             /frontend/public/brand/zaidrama-ios-1024.png
 
@@ -288,8 +289,10 @@ jobs:
           fi
           gh release upload "$TAG" public/appcast.xml public/ZaiDrama-macOS-universal.zip --clobber
           if [[ -n "$latest" && "$latest" != "$TAG" ]]; then
-            if gh release download "$latest" -p windows-latest.json -D "$RUNNER_TEMP" 2>/dev/null; then
-              gh release upload "$TAG" "$RUNNER_TEMP/windows-latest.json" --clobber
-            fi
+            for feed in windows-latest.json android-latest.json; do
+              if gh release download "$latest" -p "$feed" -D "$RUNNER_TEMP" 2>/dev/null; then
+                gh release upload "$TAG" "$RUNNER_TEMP/$feed" --clobber
+              fi
+            done
           fi
           gh release edit "$TAG" --draft=false --latest
