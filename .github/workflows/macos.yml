@@ -107,6 +107,7 @@ jobs:
       - name: Exercise an isolated in-app upgrade
         working-directory: private-source
         run: |
+          python3 -c "import http.server, pathlib"
           bash desktop/macos/packaging/test-sparkle-update.sh "$RUNNER_TEMP/mac-qa/ZaiDrama-macOS-universal.zip" > "$RUNNER_TEMP/mac-logs/update-test.log" 2>&1
 
       - name: Install the Developer ID identity and notarization profile
