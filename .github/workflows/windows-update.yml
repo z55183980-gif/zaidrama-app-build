@@ -1,53 +1,61 @@
-name: Windows update manifest
-run-name: Windows update · v${{ inputs.version }}+${{ inputs.build }}
+name: Windows update signature
+run-name: Windows update signature · v${{ inputs.version }}
+
+# Signs the Electron NSIS update manifest (electron-builder's latest.yml) with the
+# release Ed25519 key. The desktop shell refuses to update unless
+# https://dl.zaidrama.com/windows/latest.yml.sig verifies against its pinned key and
+# electron-updater's view of latest.yml lists exactly the signed installer sha512.
+#
+# Release flow:
+#   1. Upload ZaiDrama-Setup.exe, ZaiDrama-Setup.exe.blockmap and latest.yml from
+#      `pnpm run pack:win` to the R2 staging folder windows/<version>/.
+#   2. Run this workflow. It re-downloads the staged files, checks every sha512/size
+#      in latest.yml against the installer, then signs the exact latest.yml bytes.
+#   3. Download the `windows-update-<version>` artifact and copy the staged installer,
+#      blockmap, then latest.yml.sig and latest.yml (byte-for-byte, unchanged) to
+#      windows/ in R2. Clients only accept the pair once both are live.
 
 'on':
   workflow_dispatch:
     inputs:
       version:
-        description: Three-part Windows version (e.g. 0.2.4)
+        description: Three-part desktop version from desktop/electron/package.json (e.g. 0.3.1)
         type: string
         required: true
-      build:
-        description: Positive integer build number
-        type: string
-        required: true
-        default: '1'
-      installer_url:
-        description: Public HTTPS URL of ZaiDrama-Windows-x64-Setup-<version>.exe (with .sha256 sidecar)
-        type: string
-        required: true
-      notes:
-        description: Optional release notes shown in the updater dialog
+      staging_url:
+        description: HTTPS folder holding the staged latest.yml and installer (default https://dl.zaidrama.com/windows/<version>)
         type: string
         required: false
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: publish-windows-update
   cancel-in-progress: false
 
 jobs:
-  publish:
+  sign:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: appstore
     timeout-minutes: 15
     env:
       VERSION: ${{ inputs.version }}
-      BUILD: ${{ inputs.build }}
-      INSTALLER_URL: ${{ inputs.installer_url }}
-      NOTES: ${{ inputs.notes }}
+      STAGING_URL_INPUT: ${{ inputs.staging_url }}
     steps:
       - name: Validate inputs
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]]
-          [[ "$BUILD" =~ ^[1-9][0-9]{0,8}$ ]]
-          [[ "$INSTALLER_URL" == https://* ]]
+          staging="${STAGING_URL_INPUT:-https://dl.zaidrama.com/windows/${VERSION}}"
+          staging="${staging%/}"
+          if [[ ! "$staging" =~ ^https://dl\.zaidrama\.com/windows/[A-Za-z0-9._/-]+$ ]]; then
+            echo "staging_url must be an https://dl.zaidrama.com/windows/... folder" >&2
+            exit 1
+          fi
+          echo "STAGING_URL=$staging" >> "$GITHUB_ENV"
 
       - name: Fetch manifest signer from private source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -61,44 +69,57 @@ jobs:
           show-progress: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /desktop/windows/VERSION
-            /desktop/windows/packaging/make_update_manifest.py
+            /desktop/electron/scripts/sign-update-manifest.mjs
 
-      - name: Download installer and checksum
+      - name: Download staged manifest and installer
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/win"
-          name="ZaiDrama-Windows-x64-Setup-${VERSION}.exe"
-          curl -fsSL "$INSTALLER_URL" -o "$RUNNER_TEMP/win/$name"
-          curl -fsSL "${INSTALLER_URL}.sha256" -o "$RUNNER_TEMP/win/${name}.sha256"
-          (cd "$RUNNER_TEMP/win" && sha256sum --check "${name}.sha256")
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$stage"
+          signer=private-source/desktop/electron/scripts/sign-update-manifest.mjs
+          curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "$STAGING_URL/latest.yml" -o "$stage/latest.yml"
+          cat "$stage/latest.yml"
+          # --list-files also validates the manifest shape and version, and only
+          # prints bare file names, so nothing outside the staging folder is fetched.
+          node "$signer" --manifest "$stage/latest.yml" --list-files --expect-version "$VERSION" > "$RUNNER_TEMP/files.txt"
+          while IFS= read -r name; do
+            curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "$STAGING_URL/$name" -o "$stage/$name"
+          done < "$RUNNER_TEMP/files.txt"
+          node "$signer" --manifest "$stage/latest.yml" --check-only --expect-version "$VERSION"
 
-      - name: Sign windows-latest.json
+      - name: Sign latest.yml
         env:
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          ZAIDRAMA_UPDATE_SIGNING_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet cryptography
-          name="ZaiDrama-Windows-x64-Setup-${VERSION}.exe"
-          python3 private-source/desktop/windows/packaging/make_update_manifest.py \
-            --installer "$RUNNER_TEMP/win/$name" \
-            --output "$RUNNER_TEMP/win/windows-latest.json" \
-            --version "$VERSION" \
-            --build "$BUILD" \
-            --url "$INSTALLER_URL" \
-            --notes "$NOTES"
-          cat "$RUNNER_TEMP/win/windows-latest.json"
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$stage/latest.yml" "$RUNNER_TEMP/out/latest.yml"
+          node private-source/desktop/electron/scripts/sign-update-manifest.mjs \
+            --manifest "$RUNNER_TEMP/out/latest.yml" \
+            --artifacts-dir "$stage" \
+            --expect-version "$VERSION" \
+            --out "$RUNNER_TEMP/out/latest.yml.sig"
+          {
+            echo "### Windows update v${VERSION}"
+            echo ""
+            echo "Staged at \`${STAGING_URL}\`. Copy the installer and blockmap, then \`latest.yml.sig\` and \`latest.yml\` from the artifact, unchanged, to \`windows/\` in R2."
+            echo ""
+            echo "\`latest.yml\` sha256: \`$(sha256sum "$RUNNER_TEMP/out/latest.yml" | cut -d' ' -f1)\`"
+            echo ""
+            echo "\`latest.yml.sig\`: \`$(cat "$RUNNER_TEMP/out/latest.yml.sig")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload windows-latest.json to the latest public release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          latest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
-          if [[ -z "$latest" ]]; then
-            echo "No latest release found in $GH_REPO" >&2
-            exit 1
-          fi
-          gh release upload "$latest" "$RUNNER_TEMP/win/windows-latest.json" --clobber
-          echo "Uploaded windows-latest.json to release $latest"
+      - name: Upload signed manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-update-${{ inputs.version }}
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/out/latest.yml
+            ${{ runner.temp }}/out/latest.yml.sig
+          if-no-files-found: error
+
+      - name: Cleanup private source checkout
+        if: always()
+        run: rm -rf "$GITHUB_WORKSPACE/private-source"
