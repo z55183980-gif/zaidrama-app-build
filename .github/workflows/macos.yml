@@ -1,5 +1,5 @@
-name: macOS desktop build
-run-name: macOS ${{ inputs.mode }} · ${{ inputs.source_sha }}
+name: macOS desktop build (Electron)
+run-name: macOS Electron ${{ inputs.mode }} · ${{ inputs.source_sha }}
 
 'on':
   workflow_dispatch:
@@ -9,15 +9,15 @@ run-name: macOS ${{ inputs.mode }} · ${{ inputs.source_sha }}
         type: string
         required: true
       mode:
-        description: Validate a reviewed commit or sign and notarize the current private main
+        description: Validate a reviewed commit (qa) or sign & notarize private main (release)
         type: choice
         options: [qa, release]
         default: qa
       runner:
-        description: Hosted macOS 26 build runner
+        description: Hosted macOS build runner
         type: choice
-        default: macos-26
-        options: [macos-26, macos-26-intel]
+        default: macos-15
+        options: [macos-15, macos-26]
 
 permissions:
   contents: read
@@ -25,16 +25,13 @@ permissions:
 jobs:
   mac:
     if: github.ref == 'refs/heads/main'
-    runs-on: ${{ inputs.runner == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
-    outputs:
-      tag: ${{ steps.public_update.outputs.tag }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     environment: appstore
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       SOURCE_SHA: ${{ inputs.source_sha }}
       MODE: ${{ inputs.mode }}
-      BUILD_NUMBER: ${{ github.run_number }}
-      NOTARY_PROFILE: zaidrama-macos-release
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     defaults:
       run:
         shell: bash
@@ -45,7 +42,7 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$MODE" == qa || "$MODE" == release ]]
 
-      - name: Fetch reviewed private source
+      - name: Fetch reviewed private source (desktop/electron + shared browser-scripts)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: z55183980-gif/zaidrama
@@ -57,242 +54,146 @@ jobs:
           show-progress: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /desktop/macos/
-            /desktop/VERSION
-            /ios/Package.swift
-            /ios/ZaiDrama/Conversation/Markdown/
-            /ios/ZaiDrama/Core/CrashReports/
-            /ios/ZaiDrama/Shell/BrandIcon/
-            /frontend/public/brand/zaidrama-ios-1024.png
+            /desktop/electron/
+            /desktop/shared/browser-scripts/
 
-      - name: Match the trusted source before executing it
+      - name: Verify source SHA
         working-directory: private-source
         run: |
           set -euo pipefail
           if [[ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ]]; then
-            echo '::error::Source SHA mismatch. A release must specify the current private main commit.'
-            exit 1
-          fi
-          mkdir -m 700 "$RUNNER_TEMP/mac-logs"
-
-      - name: Compile and run the Mac test suites
-        working-directory: private-source
-        env:
-          ZAIDRAMA_TEST_KEYCHAIN: '1'
-        run: |
-          if ! swift test --package-path desktop/macos > "$RUNNER_TEMP/mac-logs/tests.log" 2>&1; then
-            echo '::error::Mac compilation or tests failed; read the encrypted diagnostics.'
-            echo '--- compiler errors ---'
-            grep -E '(^|/)[^ :]+:[0-9]+(:[0-9]+)?: (fatal )?error: |^error: ' "$RUNNER_TEMP/mac-logs/tests.log" \
-              | sed -e "s|$GITHUB_WORKSPACE/private-source/||g" -e 's|^.*/desktop/macos/|desktop/macos/|' \
-              | cut -c1-400 | sort -u | head -200 || true
-            echo '--- test failures ---'
-            grep -E "Test Case .* failed|XCTAssert|failed \(" "$RUNNER_TEMP/mac-logs/tests.log" \
-              | sed -e "s|$GITHUB_WORKSPACE/private-source/||g" \
-              | cut -c1-400 | head -100 || true
+            echo '::error::Source SHA mismatch. Release must match current private main.'
             exit 1
           fi
 
-      - name: Build and open the packaged Intel and Apple silicon app
-        working-directory: private-source
+      - name: Setup Node.js 22 and pnpm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@12 --activate
+
+      - name: Install dependencies, typecheck, and run Vitest
+        working-directory: private-source/desktop/electron
         run: |
           set -euo pipefail
-          exec > "$RUNNER_TEMP/mac-logs/build.log" 2>&1
-          desktop/macos/packaging/build-app.sh "$RUNNER_TEMP/mac-qa"
-          archive="$RUNNER_TEMP/mac-qa/ZaiDrama-macOS-universal.zip"
-          (cd "$RUNNER_TEMP/mac-qa" && shasum -a 256 -c ZaiDrama-macOS-universal.zip.sha256)
-          ditto -x -k "$archive" "$RUNNER_TEMP/mac-install"
-          xcrun swiftc -parse-as-library desktop/macos/packaging/CheckWorkspaceLaunch.swift -o "$RUNNER_TEMP/check-launch"
-          "$RUNNER_TEMP/check-launch" "$RUNNER_TEMP/mac-install/ZaiDrama.app"
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm build
 
-      - name: Exercise an isolated in-app upgrade
-        working-directory: private-source
-        run: |
-          python3 -c "import http.server, pathlib"
-          bash desktop/macos/packaging/test-sparkle-update.sh "$RUNNER_TEMP/mac-qa/ZaiDrama-macOS-universal.zip" > "$RUNNER_TEMP/mac-logs/update-test.log" 2>&1
-
-      - name: Install the Developer ID identity and notarization profile
-        if: inputs.mode == 'release'
+      - name: Build universal macOS Electron app (QA unsigned)
+        if: inputs.mode == 'qa'
+        working-directory: private-source/desktop/electron
         env:
-          APPLE_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
-          CERTIFICATE_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
-          P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          set -euo pipefail
+          pnpm run pack:mac
+          ls -lh release/
+
+      - name: Build, sign, and notarize universal macOS Electron app (release)
+        if: inputs.mode == 'release'
+        working-directory: private-source/desktop/electron
+        env:
+          CSC_LINK: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
           ASC_PRIVATE_KEY: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
           ASC_KEY_ID: ${{ vars.APPSTORE_API_KEY_ID }}
           ASC_ISSUER_ID: ${{ vars.APPSTORE_ISSUER_ID }}
         run: |
           set -euo pipefail
           umask 077
-          [[ "$APPLE_TEAM_ID" == YU6GT6HQJ8 ]]
-          : "${CERTIFICATE_BASE64:?Missing Developer ID certificate}" "${P12_PASSWORD:?Missing certificate password}"
+          : "${CSC_LINK:?Missing Developer ID certificate}" "${CSC_KEY_PASSWORD:?Missing certificate password}"
           : "${ASC_PRIVATE_KEY:?Missing ASC API key}" "${ASC_KEY_ID:?Missing ASC key ID}" "${ASC_ISSUER_ID:?Missing ASC issuer}"
-          temp=$(mktemp -d)
-          trap 'rm -rf "$temp"' EXIT
-          keychain="$RUNNER_TEMP/mac-release.keychain-db"
-          password=$(openssl rand -hex 32)
-          security create-keychain -p "$password" "$keychain"
-          security set-keychain-settings -lut 5400 "$keychain"
-          security unlock-keychain -p "$password" "$keychain"
-          printf '%s' "$CERTIFICATE_BASE64" | /usr/bin/base64 -D > "$temp/sign.p12"
-          security import "$temp/sign.p12" -k "$keychain" -f pkcs12 -P "$P12_PASSWORD" -T /usr/bin/codesign >/dev/null
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
-          security list-keychains -d user -s "$keychain"
-          printf '%s' "$ASC_PRIVATE_KEY" > "$temp/auth.p8"
-          xcrun notarytool store-credentials "$NOTARY_PROFILE" --keychain "$keychain" \
-            --key "$temp/auth.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" >/dev/null
 
-      - name: Sign, notarize and verify the final downloaded archive
-        if: inputs.mode == 'release'
-        working-directory: private-source
-        env:
-          APPLE_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
+          pnpm run pack:mac
+
+          test -f release/ZaiDrama-universal.zip
+          test -f release/ZaiDrama-universal.dmg
+          test -f release/latest-mac.yml
+
+          # Verify Developer ID signature on the packaged universal .app
+          app_path="release/mac-universal/ZaiDrama.app"
+          codesign --verify --deep --strict --verbose=2 "$app_path"
+
+          # Notarize the universal ZIP with Apple Notary Service
+          auth_key="$RUNNER_TEMP/asc-auth.p8"
+          printf '%s' "$ASC_PRIVATE_KEY" > "$auth_key"
+          trap 'rm -f "$auth_key"' EXIT
+
+          xcrun notarytool submit release/ZaiDrama-universal.zip \
+            --key "$auth_key" \
+            --key-id "$ASC_KEY_ID" \
+            --issuer "$ASC_ISSUER_ID" \
+            --wait
+
+          # Staple ticket onto .app, rebuild deterministic ZIP + DMG check, and refresh latest-mac.yml sha512/size
+          xcrun stapler staple "$app_path"
+          spctl --assess --type execute --verbose=4 "$app_path"
+
+          rm -f release/ZaiDrama-universal.zip
+          ditto -c -k --sequesterRsrc --keepParent "$app_path" release/ZaiDrama-universal.zip
+
+          # Also notarize & staple the DMG for direct manual downloaders
+          xcrun notarytool submit release/ZaiDrama-universal.dmg \
+            --key "$auth_key" \
+            --key-id "$ASC_KEY_ID" \
+            --issuer "$ASC_ISSUER_ID" \
+            --wait
+          xcrun stapler staple release/ZaiDrama-universal.dmg
+
+          # Recompute sha512 + size in latest-mac.yml to match the stapled ZaiDrama-universal.zip
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const zipBuf = fs.readFileSync("release/ZaiDrama-universal.zip");
+            const sha512 = crypto.createHash("sha512").update(zipBuf).digest("base64");
+            const size = zipBuf.length;
+            const dmgBuf = fs.readFileSync("release/ZaiDrama-universal.dmg");
+            const dmgSha512 = crypto.createHash("sha512").update(dmgBuf).digest("base64");
+            const dmgSize = dmgBuf.length;
+            let yml = fs.readFileSync("release/latest-mac.yml", "utf8");
+            yml = yml.replace(
+              /(- url: ZaiDrama-universal\.zip\n\s+sha512: )[^\n]+(\n\s+size: )\d+/,
+              `$1${sha512}$2${size}`
+            );
+            yml = yml.replace(
+              /(- url: ZaiDrama-universal\.dmg\n\s+sha512: )[^\n]+(\n\s+size: )\d+/,
+              `$1${dmgSha512}$2${dmgSize}`
+            );
+            yml = yml.replace(
+              /(path: ZaiDrama-universal\.zip\nsha512: )[^\n]+/,
+              `$1${sha512}`
+            );
+            fs.writeFileSync("release/latest-mac.yml", yml, "utf8");
+            console.log(yml);
+          '
+
+      - name: Generate checksums and stage release outputs
+        working-directory: private-source/desktop/electron/release
         run: |
           set -euo pipefail
-          exec > "$RUNNER_TEMP/mac-logs/release.log" 2>&1
-          export SIGNING_KEYCHAIN="$RUNNER_TEMP/mac-release.keychain-db"
-          desktop/macos/packaging/release-app.sh "$RUNNER_TEMP/mac-qa/ZaiDrama-macOS-universal.zip" "$RUNNER_TEMP/mac-release"
-          archive="$RUNNER_TEMP/mac-release/ZaiDrama-macOS-$(cat desktop/VERSION)-$BUILD_NUMBER-universal.zip"
-          CHECK_WORKSPACE_LAUNCH=1 desktop/macos/packaging/verify-installed-app.sh "$archive" "$archive.sha256"
+          shasum -a 256 ZaiDrama-universal.zip > ZaiDrama-universal.zip.sha256
+          shasum -a 256 ZaiDrama-universal.dmg > ZaiDrama-universal.dmg.sha256
+          shasum -a 256 -c ZaiDrama-universal.zip.sha256
+          shasum -a 256 -c ZaiDrama-universal.dmg.sha256
+          ls -lh ZaiDrama-universal.* latest-mac.yml
 
-      - name: Sign the public update feed and stage the notarized installer
-        if: inputs.mode == 'release'
-        working-directory: private-source
-        env:
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          exec > "$RUNNER_TEMP/mac-logs/appcast.log" 2>&1
-          public="$RUNNER_TEMP/mac-public"
-          mkdir -m 700 "$public"
-          version=$(cat desktop/VERSION)
-          archive="$RUNNER_TEMP/mac-release/ZaiDrama-macOS-$version-$BUILD_NUMBER-universal.zip"
-          # SwiftPM may extract only the framework. Use the signing tools from the same locked binary artifact.
-          package_version=$(jq -er '.pins[] | select(.identity=="sparkle") | .state.version' desktop/macos/Package.resolved)
-          manifest=$(find desktop/macos/.build/checkouts -maxdepth 2 -ipath '*/sparkle/Package.swift' -print)
-          checksum=$(sed -nE 's/^let checksum[[:space:]]*=[[:space:]]*"([0-9a-f]{64})".*/\1/p' "$manifest")
-          [[ "$package_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$checksum" =~ ^[0-9a-f]{64}$ ]]
-          tools="$RUNNER_TEMP/sparkle-tools"
-          curl -fsSL --retry 3 "https://github.com/sparkle-project/Sparkle/releases/download/$package_version/Sparkle-for-Swift-Package-Manager.zip" -o "$tools.zip"
-          echo "$checksum  $tools.zip" | shasum -a 256 -c -
-          ditto -x -k "$tools.zip" "$tools"
-          signer="$tools/bin/sign_update"
-          python3 desktop/macos/packaging/make-appcast.py --archive "$archive" --output "$public/appcast.xml" --sign-update "$signer"
-          cp "$archive" "$public/ZaiDrama-macOS-universal.zip"
-          echo "tag=macos-v$version-build.$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
-        id: public_update
-
-      - name: Stage public distribution files
-        if: inputs.mode == 'release'
+      - name: Upload macOS Electron release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: public-mac-update
-          path: |
-            ${{ runner.temp }}/mac-public/appcast.xml
-            ${{ runner.temp }}/mac-public/ZaiDrama-macOS-universal.zip
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Encrypt the verified archive and checksum for maintainers
-        env:
-          RECIPIENT_CERT: ${{ vars.DIAGNOSTICS_PUBLIC_CERT }}
-        run: |
-          set -euo pipefail
-          umask 077
-          printf '%s\n' "$RECIPIENT_CERT" > "$RUNNER_TEMP/mac-recipient.pem"
-          cd "$RUNNER_TEMP/mac-$MODE"
-          printf '%s\n' "$SOURCE_SHA" > SOURCE_SHA
-          files=(*.zip *.sha256 SOURCE_SHA)
-          if [[ "$MODE" == release ]]; then files+=(notary-submission.json); fi
-          tar -cf - "${files[@]}" | openssl smime -encrypt -binary -aes-256-cbc -outform DER \
-            -out "$RUNNER_TEMP/mac-package.enc" "$RUNNER_TEMP/mac-recipient.pem"
-
-      - name: Save encrypted Mac app
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: mac-${{ inputs.mode }}-${{ inputs.source_sha }}
-          path: ${{ runner.temp }}/mac-package.enc
+          name: electron-mac-${{ inputs.mode }}-${{ inputs.source_sha }}
           retention-days: 7
+          path: |
+            private-source/desktop/electron/release/ZaiDrama-universal.zip
+            private-source/desktop/electron/release/ZaiDrama-universal.zip.sha256
+            private-source/desktop/electron/release/ZaiDrama-universal.dmg
+            private-source/desktop/electron/release/ZaiDrama-universal.dmg.sha256
+            private-source/desktop/electron/release/latest-mac.yml
           if-no-files-found: error
 
-      - name: Encrypt private diagnostics
-        if: failure()
-        env:
-          RECIPIENT_CERT: ${{ vars.DIAGNOSTICS_PUBLIC_CERT }}
-        run: |
-          set -euo pipefail
-          umask 077
-          [[ -d "$RUNNER_TEMP/mac-logs" ]] || exit 0
-          printf '%s\n' "$RECIPIENT_CERT" > "$RUNNER_TEMP/mac-recipient.pem"
-          tar -czf - -C "$RUNNER_TEMP/mac-logs" . | openssl smime -encrypt -binary -aes-256-cbc -outform DER \
-            -out "$RUNNER_TEMP/mac-diagnostics.enc" "$RUNNER_TEMP/mac-recipient.pem"
-
-      - name: Save encrypted diagnostics
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: encrypted-mac-diagnostics
-          path: ${{ runner.temp }}/mac-diagnostics.enc
-          retention-days: 1
-          if-no-files-found: ignore
-
-      - name: Remove ephemeral keychain and build files
+      - name: Cleanup private source checkout
         if: always()
-        run: |
-          set -eu
-          keychain="$RUNNER_TEMP/mac-release.keychain-db"
-          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
-          rm -rf "$GITHUB_WORKSPACE/private-source" "$RUNNER_TEMP/mac-qa" "$RUNNER_TEMP/mac-install" \
-            "$RUNNER_TEMP/mac-release" "$RUNNER_TEMP/mac-logs"
-          rm -f "$RUNNER_TEMP/check-launch" "$RUNNER_TEMP/mac-recipient.pem" \
-            "$RUNNER_TEMP/mac-package.enc" "$RUNNER_TEMP/mac-diagnostics.enc"
-
-  publish:
-    name: Publish the stable macOS update
-    if: inputs.mode == 'release'
-    needs: mac
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: publish-macos-stable
-      cancel-in-progress: false
-    steps:
-      - name: Download only public distribution files
-        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
-        with:
-          name: public-mac-update
-          path: public
-      - name: Publish ZIP and feed together
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.mac.outputs.tag }}
-          BUILD: ${{ github.run_number }}
-        run: |
-          set -euo pipefail
-          [[ "$TAG" =~ ^macos-v[0-9]+\.[0-9]+\.[0-9]+-build\.$BUILD$ ]]
-          latest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
-          if [[ "$latest" =~ ^macos-v.*-build\.([0-9]+)$ ]] && (( BASH_REMATCH[1] > BUILD )); then
-            echo "A newer build is already published." >&2
-            exit 1
-          fi
-          if gh release view "$TAG" --json isDraft > release-state.json 2>/dev/null; then
-            if [[ $(jq -r .isDraft release-state.json) == false ]]; then
-              mkdir existing
-              gh release download "$TAG" -D existing
-              cmp existing/appcast.xml public/appcast.xml
-              cmp existing/ZaiDrama-macOS-universal.zip public/ZaiDrama-macOS-universal.zip
-              exit 0
-            fi
-          else
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "ZaiDrama for macOS (build $BUILD)" --notes "Signed and notarized universal macOS application."
-          fi
-          gh release upload "$TAG" public/appcast.xml public/ZaiDrama-macOS-universal.zip --clobber
-          if [[ -n "$latest" && "$latest" != "$TAG" ]]; then
-            for feed in windows-latest.json android-latest.json; do
-              if gh release download "$latest" -p "$feed" -D "$RUNNER_TEMP" 2>/dev/null; then
-                gh release upload "$TAG" "$RUNNER_TEMP/$feed" --clobber
-              fi
-            done
-          fi
-          gh release edit "$TAG" --draft=false --latest
+        run: rm -rf "$GITHUB_WORKSPACE/private-source"
