@@ -1,0 +1,184 @@
+name: Desktop Web Bundle OTA publish (R2)
+run-name: Desktop Web Bundle ${{ inputs.mode }} · ${{ inputs.source_sha }}
+
+'on':
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full reviewed commit SHA in the private ZaiDrama repository
+        type: string
+        required: true
+      mode:
+        description: Validate & pack (qa) or Ed25519-sign & publish to R2 (release)
+        type: choice
+        options: [qa, release]
+        default: qa
+      min_shell_version:
+        description: Minimum Electron shell version allowed to consume this web bundle (blank = package.json version)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-web-bundle-${{ inputs.mode }}
+  cancel-in-progress: false
+
+jobs:
+  web-bundle:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: appstore
+    timeout-minutes: 25
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      MODE: ${{ inputs.mode }}
+      MIN_SHELL_VERSION_INPUT: ${{ inputs.min_shell_version }}
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - name: Validate request
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$MODE" == qa || "$MODE" == release ]]
+
+      - name: Fetch reviewed private source (frontend + desktop/electron pack script)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: z55183980-gif/zaidrama
+          ref: ${{ inputs.mode == 'release' && 'refs/heads/main' || inputs.source_sha }}
+          path: private-source
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /frontend/
+            /schemas/
+            /tests/fixtures/film_ir/
+            /desktop/electron/package.json
+            /desktop/electron/scripts/pack-web-bundle.mjs
+
+      - name: Verify source SHA and resolve versions
+        working-directory: private-source
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ]]; then
+            echo '::error::Source SHA mismatch. Release must match current private main.'
+            exit 1
+          fi
+          fe_version="$(node -p 'require("./frontend/package.json").version')"
+          shell_version="$(node -p 'require("./desktop/electron/package.json").version')"
+          min_shell="${MIN_SHELL_VERSION_INPUT:-$shell_version}"
+          bundle_id="${fe_version}-${SOURCE_SHA:0:8}"
+          echo "FE_VERSION=$fe_version" >> "$GITHUB_ENV"
+          echo "MIN_SHELL_VERSION=$min_shell" >> "$GITHUB_ENV"
+          echo "BUNDLE_ID=$bundle_id" >> "$GITHUB_ENV"
+          echo "Packing desktop web bundle ${bundle_id} (minShellVersion=${min_shell})"
+
+      - name: Setup Node.js 22 and pnpm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@12 --activate
+
+      - name: Build frontend/dist
+        working-directory: private-source/frontend
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+          test -f dist/index.html
+
+      - name: Pack web bundle (QA unsigned)
+        if: inputs.mode == 'qa'
+        working-directory: private-source/desktop/electron
+        run: |
+          set -euo pipefail
+          node scripts/pack-web-bundle.mjs \
+            --dist ../../frontend/dist \
+            --out-dir release/web-bundle \
+            --bundle-id "$BUNDLE_ID" \
+            --version "$FE_VERSION" \
+            --min-shell-version "$MIN_SHELL_VERSION" \
+            --unsigned
+          ls -lh release/web-bundle/
+
+      - name: Pack and Ed25519-sign web bundle (release)
+        if: inputs.mode == 'release'
+        working-directory: private-source/desktop/electron
+        env:
+          ZAIDRAMA_UPDATE_SIGNING_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          : "${ZAIDRAMA_UPDATE_SIGNING_KEY:?Missing SPARKLE_PRIVATE_KEY in appstore environment}"
+          node scripts/pack-web-bundle.mjs \
+            --dist ../../frontend/dist \
+            --out-dir release/web-bundle \
+            --bundle-id "$BUNDLE_ID" \
+            --version "$FE_VERSION" \
+            --min-shell-version "$MIN_SHELL_VERSION"
+          test -s release/web-bundle/manifest.json.sig
+          ls -lh release/web-bundle/
+
+      - name: Publish signed web bundle to Cloudflare R2
+        if: inputs.mode == 'release'
+        working-directory: private-source/desktop/electron/release/web-bundle
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT || vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET || vars.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ENDPOINT:-}" || -z "${R2_BUCKET:-}" || -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+            echo "::error::Missing R2 configuration in environment 'appstore'."
+            exit 1
+          fi
+
+          archive_file="$(node -p 'require("./manifest.json").file')"
+
+          upload() {
+            local src="$1" key="$2" ctype="$3" ccontrol="$4"
+            aws s3 cp "$src" "s3://${R2_BUCKET}/${key}" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --content-type "$ctype" \
+              --cache-control "$ccontrol" \
+              --no-progress
+          }
+
+          # 1. Upload immutable content-addressed archive FIRST
+          upload "$archive_file" "web/${archive_file}" "application/gzip" "public, max-age=31536000, immutable"
+
+          # 2. Publish signature THEN manifest LAST with no-cache so client verification is atomic
+          upload "manifest.json.sig" "web/manifest.json.sig" "text/plain; charset=utf-8" "no-cache, no-store, must-revalidate"
+          upload "manifest.json" "web/manifest.json" "application/json; charset=utf-8" "no-cache, no-store, must-revalidate"
+
+          # 3. Verify live R2 manifest and signature match uploaded bytes
+          curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/web/manifest.json?t=$(date +%s)" -o "$RUNNER_TEMP/live-manifest.json"
+          curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/web/manifest.json.sig?t=$(date +%s)" -o "$RUNNER_TEMP/live-manifest.json.sig"
+          cmp -s "manifest.json" "$RUNNER_TEMP/live-manifest.json"
+          cmp -s "manifest.json.sig" "$RUNNER_TEMP/live-manifest.json.sig"
+
+          {
+            echo "### Desktop Web Bundle \`${BUNDLE_ID}\` published to R2"
+            echo ""
+            echo "- Source SHA: \`${SOURCE_SHA}\`"
+            echo "- Min shell version: \`${MIN_SHELL_VERSION}\`"
+            echo "- Archive: https://dl.zaidrama.com/web/${archive_file}"
+            echo "- Manifest: https://dl.zaidrama.com/web/manifest.json"
+            echo "- Signature: https://dl.zaidrama.com/web/manifest.json.sig"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup private source checkout
+        if: always()
+        run: rm -rf "$GITHUB_WORKSPACE/private-source"
