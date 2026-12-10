@@ -1,0 +1,204 @@
+name: Windows desktop build (Electron)
+run-name: Windows Electron ${{ inputs.mode }} · ${{ inputs.source_sha }}
+
+'on':
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full reviewed commit SHA in the private ZaiDrama repository
+        type: string
+        required: true
+      mode:
+        description: Validate a reviewed commit (qa) or sign & publish private main (release)
+        type: choice
+        options: [qa, release]
+        default: qa
+      publish_r2:
+        description: Upload installer, blockmap, and Ed25519-signed latest.yml to Cloudflare R2 (release mode only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-electron-${{ inputs.mode }}
+  cancel-in-progress: false
+
+jobs:
+  win:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    environment: appstore
+    timeout-minutes: 45
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      MODE: ${{ inputs.mode }}
+      PUBLISH_R2: ${{ inputs.publish_r2 }}
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate request
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$MODE" == qa || "$MODE" == release ]]
+
+      - name: Fetch reviewed private source (desktop/electron + shared browser-scripts)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: z55183980-gif/zaidrama
+          ref: ${{ inputs.mode == 'release' && 'refs/heads/main' || inputs.source_sha }}
+          path: private-source
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /desktop/electron/
+            /desktop/shared/browser-scripts/
+
+      - name: Verify source SHA and read version
+        working-directory: private-source
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ]]; then
+            echo '::error::Source SHA mismatch. Release must match current private main.'
+            exit 1
+          fi
+          version="$(node -p 'require("./desktop/electron/package.json").version')"
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]]
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "Building ZaiDrama Windows Electron v${version} (${SOURCE_SHA})"
+
+      - name: Setup Node.js 22 and pnpm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@12 --activate
+
+      - name: Install dependencies, typecheck, and run Vitest
+        working-directory: private-source/desktop/electron
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm build
+
+      - name: Build Windows x64 NSIS installer and verify manifest
+        working-directory: private-source/desktop/electron
+        run: |
+          set -euo pipefail
+          pnpm run pack:win
+          test -f release/ZaiDrama-Setup.exe
+          test -f release/ZaiDrama-Setup.exe.blockmap
+          test -f release/latest.yml
+          (
+            cd release
+            sha256sum ZaiDrama-Setup.exe > ZaiDrama-Setup.exe.sha256
+            sha256sum --check ZaiDrama-Setup.exe.sha256
+          )
+          node scripts/sign-update-manifest.mjs \
+            --manifest release/latest.yml \
+            --artifacts-dir release \
+            --check-only \
+            --expect-version "$APP_VERSION"
+
+      - name: Sign latest.yml with Ed25519 release key (release)
+        if: inputs.mode == 'release'
+        working-directory: private-source/desktop/electron
+        env:
+          ZAIDRAMA_UPDATE_SIGNING_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          : "${ZAIDRAMA_UPDATE_SIGNING_KEY:?Missing SPARKLE_PRIVATE_KEY in appstore environment}"
+          node scripts/sign-update-manifest.mjs \
+            --manifest release/latest.yml \
+            --artifacts-dir release \
+            --expect-version "$APP_VERSION" \
+            --out release/latest.yml.sig
+          test -s release/latest.yml.sig
+          ls -lh release/ZaiDrama-Setup.exe* release/latest.yml*
+
+      - name: Upload Windows Electron release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: electron-win-${{ inputs.mode }}-${{ inputs.source_sha }}
+          retention-days: 7
+          path: |
+            private-source/desktop/electron/release/ZaiDrama-Setup.exe
+            private-source/desktop/electron/release/ZaiDrama-Setup.exe.sha256
+            private-source/desktop/electron/release/ZaiDrama-Setup.exe.blockmap
+            private-source/desktop/electron/release/latest.yml
+            private-source/desktop/electron/release/latest.yml.sig
+          if-no-files-found: warn
+
+      - name: Publish Windows release to Cloudflare R2
+        if: inputs.mode == 'release' && inputs.publish_r2
+        working-directory: private-source/desktop/electron/release
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT || vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET || vars.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ENDPOINT:-}" || -z "${R2_BUCKET:-}" || -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+            echo "::error::Missing R2 configuration in environment 'appstore'. Set R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY."
+            exit 1
+          fi
+
+          upload() {
+            local src="$1" key="$2" ctype="$3" ccontrol="$4"
+            aws s3 cp "$src" "s3://${R2_BUCKET}/${key}" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --content-type "$ctype" \
+              --cache-control "$ccontrol" \
+              --no-progress
+          }
+
+          # 1. Archive versioned copies for rollback/audit
+          upload "ZaiDrama-Setup.exe" "windows/${APP_VERSION}/ZaiDrama-Setup.exe" "application/vnd.microsoft.portable-executable" "public, max-age=31536000, immutable"
+          upload "ZaiDrama-Setup.exe.blockmap" "windows/${APP_VERSION}/ZaiDrama-Setup.exe.blockmap" "application/octet-stream" "public, max-age=31536000, immutable"
+          upload "ZaiDrama-Setup.exe.sha256" "windows/${APP_VERSION}/ZaiDrama-Setup.exe.sha256" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+          upload "latest.yml.sig" "windows/${APP_VERSION}/latest.yml.sig" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+          upload "latest.yml" "windows/${APP_VERSION}/latest.yml" "text/yaml; charset=utf-8" "public, max-age=31536000, immutable"
+
+          # 2. Publish installer & blockmap to windows/ root FIRST
+          upload "ZaiDrama-Setup.exe" "windows/ZaiDrama-Setup.exe" "application/vnd.microsoft.portable-executable" "public, max-age=300"
+          upload "ZaiDrama-Setup.exe.blockmap" "windows/ZaiDrama-Setup.exe.blockmap" "application/octet-stream" "public, max-age=300"
+          upload "ZaiDrama-Setup.exe.sha256" "windows/ZaiDrama-Setup.exe.sha256" "text/plain; charset=utf-8" "public, max-age=300"
+
+          # 3. Publish latest.yml.sig THEN latest.yml LAST with no-cache so updater verification is atomic
+          upload "latest.yml.sig" "windows/latest.yml.sig" "text/plain; charset=utf-8" "no-cache, no-store, must-revalidate"
+          upload "latest.yml" "windows/latest.yml" "text/yaml; charset=utf-8" "no-cache, no-store, must-revalidate"
+
+          # 4. Verify live R2 manifest and signature match uploaded bytes
+          curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/windows/latest.yml?t=$(date +%s)" -o "$RUNNER_TEMP/live-latest.yml"
+          curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/windows/latest.yml.sig?t=$(date +%s)" -o "$RUNNER_TEMP/live-latest.yml.sig"
+          cmp -s "latest.yml" "$RUNNER_TEMP/live-latest.yml"
+          cmp -s "latest.yml.sig" "$RUNNER_TEMP/live-latest.yml.sig"
+
+          {
+            echo "### Windows Electron v${APP_VERSION} published to R2"
+            echo ""
+            echo "- Source SHA: \`${SOURCE_SHA}\`"
+            echo "- Direct installer: https://dl.zaidrama.com/windows/ZaiDrama-Setup.exe"
+            echo "- Manifest: https://dl.zaidrama.com/windows/latest.yml"
+            echo "- Signature: https://dl.zaidrama.com/windows/latest.yml.sig"
+            echo "- Archive: \`windows/${APP_VERSION}/\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup private source checkout
+        if: always()
+        run: rm -rf "$GITHUB_WORKSPACE/private-source"

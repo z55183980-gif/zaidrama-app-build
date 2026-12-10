@@ -13,6 +13,10 @@ run-name: macOS Electron ${{ inputs.mode }} · ${{ inputs.source_sha }}
         type: choice
         options: [qa, release]
         default: qa
+      publish_r2:
+        description: Upload signed & notarized release outputs to Cloudflare R2 (release mode only)
+        type: boolean
+        default: true
       runner:
         description: Hosted macOS build runner
         type: choice
@@ -21,6 +25,10 @@ run-name: macOS Electron ${{ inputs.mode }} · ${{ inputs.source_sha }}
 
 permissions:
   contents: read
+
+concurrency:
+  group: macos-electron-${{ inputs.mode }}
+  cancel-in-progress: false
 
 jobs:
   mac:
@@ -31,6 +39,7 @@ jobs:
     env:
       SOURCE_SHA: ${{ inputs.source_sha }}
       MODE: ${{ inputs.mode }}
+      PUBLISH_R2: ${{ inputs.publish_r2 }}
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     defaults:
       run:
@@ -57,7 +66,7 @@ jobs:
             /desktop/electron/
             /desktop/shared/browser-scripts/
 
-      - name: Verify source SHA
+      - name: Verify source SHA and read version
         working-directory: private-source
         run: |
           set -euo pipefail
@@ -65,6 +74,10 @@ jobs:
             echo '::error::Source SHA mismatch. Release must match current private main.'
             exit 1
           fi
+          version="$(node -p 'require("./desktop/electron/package.json").version')"
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]]
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "Building ZaiDrama macOS Electron v${version} (${SOURCE_SHA})"
 
       - name: Setup Node.js 22 and pnpm
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -193,6 +206,65 @@ jobs:
             private-source/desktop/electron/release/ZaiDrama-universal.dmg.sha256
             private-source/desktop/electron/release/latest-mac.yml
           if-no-files-found: error
+
+      - name: Publish macOS release to Cloudflare R2
+        if: inputs.mode == 'release' && inputs.publish_r2
+        working-directory: private-source/desktop/electron/release
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT || vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET || vars.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ENDPOINT:-}" || -z "${R2_BUCKET:-}" || -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+            echo "::error::Missing R2 configuration in environment 'appstore'. Set R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY."
+            exit 1
+          fi
+          command -v aws >/dev/null || brew install awscli
+
+          upload() {
+            local src="$1" key="$2" ctype="$3" ccontrol="$4"
+            aws s3 cp "$src" "s3://${R2_BUCKET}/${key}" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --content-type "$ctype" \
+              --cache-control "$ccontrol" \
+              --no-progress
+          }
+
+          # 1. Archive versioned copies for rollback/audit
+          upload "ZaiDrama-universal.dmg" "macos/${APP_VERSION}/ZaiDrama-universal.dmg" "application/x-apple-diskimage" "public, max-age=31536000, immutable"
+          upload "ZaiDrama-universal.dmg.sha256" "macos/${APP_VERSION}/ZaiDrama-universal.dmg.sha256" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+          upload "ZaiDrama-universal.zip" "macos/${APP_VERSION}/ZaiDrama-universal.zip" "application/zip" "public, max-age=31536000, immutable"
+          upload "ZaiDrama-universal.zip.sha256" "macos/${APP_VERSION}/ZaiDrama-universal.zip.sha256" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+          upload "latest-mac.yml" "macos/${APP_VERSION}/latest-mac.yml" "text/yaml; charset=utf-8" "public, max-age=31536000, immutable"
+
+          # 2. Publish binaries to macos/ root FIRST
+          upload "ZaiDrama-universal.dmg" "macos/ZaiDrama-universal.dmg" "application/x-apple-diskimage" "public, max-age=300"
+          upload "ZaiDrama-universal.dmg.sha256" "macos/ZaiDrama-universal.dmg.sha256" "text/plain; charset=utf-8" "public, max-age=300"
+          upload "ZaiDrama-universal.zip" "macos/ZaiDrama-universal.zip" "application/zip" "public, max-age=300"
+          upload "ZaiDrama-universal.zip.sha256" "macos/ZaiDrama-universal.zip.sha256" "text/plain; charset=utf-8" "public, max-age=300"
+
+          # 3. Publish latest-mac.yml LAST with no-cache so electron-updater sees the new version atomically
+          upload "latest-mac.yml" "macos/latest-mac.yml" "text/yaml; charset=utf-8" "no-cache, no-store, must-revalidate"
+
+          # 4. Verify live R2 manifest matches uploaded bytes
+          curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/macos/latest-mac.yml?t=$(date +%s)" -o "$RUNNER_TEMP/live-latest-mac.yml"
+          cmp -s "latest-mac.yml" "$RUNNER_TEMP/live-latest-mac.yml"
+
+          {
+            echo "### macOS Electron v${APP_VERSION} published to R2"
+            echo ""
+            echo "- Source SHA: \`${SOURCE_SHA}\`"
+            echo "- Direct DMG: https://dl.zaidrama.com/macos/ZaiDrama-universal.dmg"
+            echo "- Auto-update ZIP: https://dl.zaidrama.com/macos/ZaiDrama-universal.zip"
+            echo "- Manifest: https://dl.zaidrama.com/macos/latest-mac.yml"
+            echo "- Archive: \`macos/${APP_VERSION}/\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup private source checkout
         if: always()

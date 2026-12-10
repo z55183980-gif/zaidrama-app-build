@@ -1,25 +1,18 @@
 name: Windows update signature
 run-name: Windows update signature · v${{ inputs.version }}
 
-# Signs the Electron NSIS update manifest (electron-builder's latest.yml) with the
-# release Ed25519 key. The desktop shell refuses to update unless
-# https://dl.zaidrama.com/windows/latest.yml.sig verifies against its pinned key and
-# electron-updater's view of latest.yml lists exactly the signed installer sha512.
+# Signs a pre-staged Electron NSIS update manifest (electron-builder's latest.yml)
+# with the release Ed25519 key and optionally promotes the staged installer, blockmap,
+# latest.yml.sig, and latest.yml into windows/ root in Cloudflare R2.
 #
-# Release flow:
-#   1. Upload ZaiDrama-Setup.exe, ZaiDrama-Setup.exe.blockmap and latest.yml from
-#      `pnpm run pack:win` to the R2 staging folder windows/<version>/.
-#   2. Run this workflow. It re-downloads the staged files, checks every sha512/size
-#      in latest.yml against the installer, then signs the exact latest.yml bytes.
-#   3. Download the `windows-update-<version>` artifact and copy the staged installer,
-#      blockmap, then latest.yml.sig and latest.yml (byte-for-byte, unchanged) to
-#      windows/ in R2. Clients only accept the pair once both are live.
+# Prefer `windows.yml` (mode=release) for one-click CI build + sign + R2 publish.
+# Use this workflow when signing a locally built installer staged at windows/<version>/.
 
 'on':
   workflow_dispatch:
     inputs:
       version:
-        description: Three-part desktop version from desktop/electron/package.json (e.g. 0.3.1)
+        description: Three-part desktop version from desktop/electron/package.json (e.g. 0.3.9)
         type: string
         required: true
       staging_url:
@@ -27,6 +20,10 @@ run-name: Windows update signature · v${{ inputs.version }}
         type: string
         required: false
         default: ''
+      publish_r2:
+        description: Promote staged installer, blockmap, and signed latest.yml pair to R2 windows/ root
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -44,6 +41,7 @@ jobs:
     env:
       VERSION: ${{ inputs.version }}
       STAGING_URL_INPUT: ${{ inputs.staging_url }}
+      PUBLISH_R2: ${{ inputs.publish_r2 }}
     steps:
       - name: Validate inputs
         run: |
@@ -84,6 +82,7 @@ jobs:
           node "$signer" --manifest "$stage/latest.yml" --list-files --expect-version "$VERSION" > "$RUNNER_TEMP/files.txt"
           while IFS= read -r name; do
             curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "$STAGING_URL/$name" -o "$stage/$name"
+            curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "$STAGING_URL/${name}.blockmap" -o "$stage/${name}.blockmap" || true
           done < "$RUNNER_TEMP/files.txt"
           node "$signer" --manifest "$stage/latest.yml" --check-only --expect-version "$VERSION"
 
@@ -103,7 +102,7 @@ jobs:
           {
             echo "### Windows update v${VERSION}"
             echo ""
-            echo "Staged at \`${STAGING_URL}\`. Copy the installer and blockmap, then \`latest.yml.sig\` and \`latest.yml\` from the artifact, unchanged, to \`windows/\` in R2."
+            echo "Staged at \`${STAGING_URL}\`."
             echo ""
             echo "\`latest.yml\` sha256: \`$(sha256sum "$RUNNER_TEMP/out/latest.yml" | cut -d' ' -f1)\`"
             echo ""
@@ -119,6 +118,54 @@ jobs:
             ${{ runner.temp }}/out/latest.yml
             ${{ runner.temp }}/out/latest.yml.sig
           if-no-files-found: error
+
+      - name: Publish staged Windows release to Cloudflare R2
+        if: inputs.publish_r2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT || vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET || vars.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ENDPOINT:-}" || -z "${R2_BUCKET:-}" || -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+            echo "::error::Missing R2 configuration in environment 'appstore'. Set R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY."
+            exit 1
+          fi
+          stage="$RUNNER_TEMP/stage"
+          out="$RUNNER_TEMP/out"
+
+          upload() {
+            local src="$1" key="$2" ctype="$3" ccontrol="$4"
+            aws s3 cp "$src" "s3://${R2_BUCKET}/${key}" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --content-type "$ctype" \
+              --cache-control "$ccontrol" \
+              --no-progress
+          }
+
+          # Archive signature next to staged version folder
+          upload "$out/latest.yml.sig" "windows/${VERSION}/latest.yml.sig" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+
+          # Publish binaries FIRST, then latest.yml.sig + latest.yml LAST
+          while IFS= read -r name; do
+            upload "$stage/$name" "windows/$name" "application/vnd.microsoft.portable-executable" "public, max-age=300"
+            if [[ -f "$stage/${name}.blockmap" ]]; then
+              upload "$stage/${name}.blockmap" "windows/${name}.blockmap" "application/octet-stream" "public, max-age=300"
+            fi
+          done < "$RUNNER_TEMP/files.txt"
+
+          upload "$out/latest.yml.sig" "windows/latest.yml.sig" "text/plain; charset=utf-8" "no-cache, no-store, must-revalidate"
+          upload "$out/latest.yml" "windows/latest.yml" "text/yaml; charset=utf-8" "no-cache, no-store, must-revalidate"
+
+          curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/windows/latest.yml?t=$(date +%s)" -o "$RUNNER_TEMP/live-latest.yml"
+          curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/windows/latest.yml.sig?t=$(date +%s)" -o "$RUNNER_TEMP/live-latest.yml.sig"
+          cmp -s "$out/latest.yml" "$RUNNER_TEMP/live-latest.yml"
+          cmp -s "$out/latest.yml.sig" "$RUNNER_TEMP/live-latest.yml.sig"
 
       - name: Cleanup private source checkout
         if: always()
