@@ -46,7 +46,7 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$MODE" == qa || "$MODE" == release ]]
 
-      - name: Fetch reviewed private source (desktop/electron + shared browser-scripts)
+      - name: Fetch reviewed private source (frontend + desktop/electron + shared browser-scripts)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: z55183980-gif/zaidrama
@@ -58,6 +58,7 @@ jobs:
           show-progress: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /frontend/
             /desktop/electron/
             /desktop/shared/browser-scripts/
 
@@ -82,14 +83,34 @@ jobs:
       - name: Enable pnpm
         run: corepack enable && corepack prepare pnpm@12 --activate
 
+      - name: Build bundled frontend web assets (frontend/dist)
+        working-directory: private-source/frontend
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+          test -f dist/index.html
+
       - name: Install dependencies, typecheck, and run Vitest
         working-directory: private-source/desktop/electron
+        env:
+          # Avoid GitHub windows-latest 8.3 short-name RUNNER~1 in default TEMP/TMP,
+          # which differs from fs.realpathSync canonical path in path-safety tests.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
           pnpm build
+          node scripts/pack-web-bundle.mjs \
+            --dist ../../frontend/dist \
+            --out-dir "$RUNNER_TEMP/web-bundle-meta" \
+            --bundle-id "${APP_VERSION}-${SOURCE_SHA:0:8}" \
+            --min-shell-version "$APP_VERSION" \
+            --unsigned \
+            --write-meta
 
       - name: Build Windows x64 NSIS installer and verify manifest
         working-directory: private-source/desktop/electron
