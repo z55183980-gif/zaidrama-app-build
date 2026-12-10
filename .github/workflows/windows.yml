@@ -59,6 +59,8 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /frontend/
+            /schemas/
+            /tests/fixtures/film_ir/
             /desktop/electron/
             /desktop/shared/browser-scripts/
 
@@ -73,6 +75,11 @@ jobs:
           version="$(node -p 'require("./desktop/electron/package.json").version')"
           [[ "$version" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]]
           echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          if [[ -f desktop/electron/scripts/pack-web-bundle.mjs ]]; then
+            echo "HAS_WEB_BUNDLE=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_WEB_BUNDLE=false" >> "$GITHUB_ENV"
+          fi
           echo "Building ZaiDrama Windows Electron v${version} (${SOURCE_SHA})"
 
       - name: Setup Node.js 22 and pnpm
@@ -84,6 +91,7 @@ jobs:
         run: corepack enable && corepack prepare pnpm@12 --activate
 
       - name: Build bundled frontend web assets (frontend/dist)
+        if: env.HAS_WEB_BUNDLE == 'true'
         working-directory: private-source/frontend
         run: |
           set -euo pipefail
@@ -104,13 +112,15 @@ jobs:
           pnpm typecheck
           pnpm test
           pnpm build
-          node scripts/pack-web-bundle.mjs \
-            --dist ../../frontend/dist \
-            --out-dir "$RUNNER_TEMP/web-bundle-meta" \
-            --bundle-id "${APP_VERSION}-${SOURCE_SHA:0:8}" \
-            --min-shell-version "$APP_VERSION" \
-            --unsigned \
-            --write-meta
+          if [[ "${HAS_WEB_BUNDLE:-false}" == "true" ]]; then
+            node scripts/pack-web-bundle.mjs \
+              --dist ../../frontend/dist \
+              --out-dir "$RUNNER_TEMP/web-bundle-meta" \
+              --bundle-id "${APP_VERSION}-${SOURCE_SHA:0:8}" \
+              --min-shell-version "$APP_VERSION" \
+              --unsigned \
+              --write-meta
+          fi
 
       - name: Build Windows x64 NSIS installer and verify manifest
         working-directory: private-source/desktop/electron
