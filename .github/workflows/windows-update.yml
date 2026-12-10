@@ -153,9 +153,13 @@ jobs:
 
           # Publish binaries FIRST, then latest.yml.sig + latest.yml LAST
           while IFS= read -r name; do
-            upload "$stage/$name" "windows/$name" "application/vnd.microsoft.portable-executable" "public, max-age=300"
+            cc="public, max-age=300"
+            if [[ "$name" == *"-${VERSION}."* ]]; then
+              cc="public, max-age=31536000, immutable"
+            fi
+            upload "$stage/$name" "windows/$name" "application/vnd.microsoft.portable-executable" "$cc"
             if [[ -f "$stage/${name}.blockmap" ]]; then
-              upload "$stage/${name}.blockmap" "windows/${name}.blockmap" "application/octet-stream" "public, max-age=300"
+              upload "$stage/${name}.blockmap" "windows/${name}.blockmap" "application/octet-stream" "$cc"
             fi
           done < "$RUNNER_TEMP/files.txt"
 

@@ -147,10 +147,13 @@ jobs:
           : "${CSC_LINK:?Missing Developer ID certificate}" "${CSC_KEY_PASSWORD:?Missing certificate password}"
           : "${ASC_PRIVATE_KEY:?Missing ASC API key}" "${ASC_KEY_ID:?Missing ASC key ID}" "${ASC_ISSUER_ID:?Missing ASC issuer}"
 
+          ZIP_NAME="ZaiDrama-${APP_VERSION}-universal.zip"
+          DMG_NAME="ZaiDrama-${APP_VERSION}-universal.dmg"
+
           pnpm run pack:mac
 
-          test -f release/ZaiDrama-universal.zip
-          test -f release/ZaiDrama-universal.dmg
+          test -f "release/${ZIP_NAME}"
+          test -f "release/${DMG_NAME}"
           test -f release/latest-mac.yml
 
           # Verify Developer ID signature on the packaged universal .app
@@ -162,7 +165,7 @@ jobs:
           printf '%s' "$ASC_PRIVATE_KEY" > "$auth_key"
           trap 'rm -f "$auth_key"' EXIT
 
-          xcrun notarytool submit release/ZaiDrama-universal.zip \
+          xcrun notarytool submit "release/${ZIP_NAME}" \
             --key "$auth_key" \
             --key-id "$ASC_KEY_ID" \
             --issuer "$ASC_ISSUER_ID" \
@@ -172,40 +175,41 @@ jobs:
           xcrun stapler staple "$app_path"
           spctl --assess --type execute --verbose=4 "$app_path"
 
-          rm -f release/ZaiDrama-universal.zip
-          ditto -c -k --sequesterRsrc --keepParent "$app_path" release/ZaiDrama-universal.zip
+          rm -f "release/${ZIP_NAME}"
+          ditto -c -k --sequesterRsrc --keepParent "$app_path" "release/${ZIP_NAME}"
 
           # Also notarize & staple the DMG for direct manual downloaders
-          xcrun notarytool submit release/ZaiDrama-universal.dmg \
+          xcrun notarytool submit "release/${DMG_NAME}" \
             --key "$auth_key" \
             --key-id "$ASC_KEY_ID" \
             --issuer "$ASC_ISSUER_ID" \
             --wait
-          xcrun stapler staple release/ZaiDrama-universal.dmg
+          xcrun stapler staple "release/${DMG_NAME}"
 
-          # Recompute sha512 + size in latest-mac.yml to match the stapled ZaiDrama-universal.zip
+          # Recompute sha512 + size in latest-mac.yml to match the stapled versioned ZIP and DMG
           node -e '
             const fs = require("node:fs");
             const crypto = require("node:crypto");
-            const zipBuf = fs.readFileSync("release/ZaiDrama-universal.zip");
+            const ver = process.env.APP_VERSION;
+            const zipName = `ZaiDrama-${ver}-universal.zip`;
+            const dmgName = `ZaiDrama-${ver}-universal.dmg`;
+            const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const zipBuf = fs.readFileSync(`release/${zipName}`);
             const sha512 = crypto.createHash("sha512").update(zipBuf).digest("base64");
             const size = zipBuf.length;
-            const dmgBuf = fs.readFileSync("release/ZaiDrama-universal.dmg");
+            const dmgBuf = fs.readFileSync(`release/${dmgName}`);
             const dmgSha512 = crypto.createHash("sha512").update(dmgBuf).digest("base64");
             const dmgSize = dmgBuf.length;
             let yml = fs.readFileSync("release/latest-mac.yml", "utf8");
-            yml = yml.replace(
-              /(- url: ZaiDrama-universal\.zip\n\s+sha512: )[^\n]+(\n\s+size: )\d+/,
-              `$1${sha512}$2${size}`
-            );
-            yml = yml.replace(
-              /(- url: ZaiDrama-universal\.dmg\n\s+sha512: )[^\n]+(\n\s+size: )\d+/,
-              `$1${dmgSha512}$2${dmgSize}`
-            );
-            yml = yml.replace(
-              /(path: ZaiDrama-universal\.zip\nsha512: )[^\n]+/,
-              `$1${sha512}`
-            );
+            const zipRe = new RegExp(`(- url: [\x27"]?${esc(zipName)}[\x27"]?\\n\\s+sha512: )[^\\n]+(\\n\\s+size: )\\d+`);
+            const dmgRe = new RegExp(`(- url: [\x27"]?${esc(dmgName)}[\x27"]?\\n\\s+sha512: )[^\\n]+(\\n\\s+size: )\\d+`);
+            const pathRe = new RegExp(`(path: [\x27"]?${esc(zipName)}[\x27"]?\\nsha512: )[^\\n]+`);
+            if (!zipRe.test(yml) || !dmgRe.test(yml) || !pathRe.test(yml)) {
+              throw new Error(`latest-mac.yml did not match expected versioned entries (${zipName}, ${dmgName}):\n${yml}`);
+            }
+            yml = yml.replace(zipRe, `$1${sha512}$2${size}`);
+            yml = yml.replace(dmgRe, `$1${dmgSha512}$2${dmgSize}`);
+            yml = yml.replace(pathRe, `$1${sha512}`);
             fs.writeFileSync("release/latest-mac.yml", yml, "utf8");
             console.log(yml);
           '
@@ -214,11 +218,13 @@ jobs:
         working-directory: private-source/desktop/electron/release
         run: |
           set -euo pipefail
-          shasum -a 256 ZaiDrama-universal.zip > ZaiDrama-universal.zip.sha256
-          shasum -a 256 ZaiDrama-universal.dmg > ZaiDrama-universal.dmg.sha256
-          shasum -a 256 -c ZaiDrama-universal.zip.sha256
-          shasum -a 256 -c ZaiDrama-universal.dmg.sha256
-          ls -lh ZaiDrama-universal.* latest-mac.yml
+          ZIP_NAME="ZaiDrama-${APP_VERSION}-universal.zip"
+          DMG_NAME="ZaiDrama-${APP_VERSION}-universal.dmg"
+          shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+          shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256"
+          shasum -a 256 -c "${ZIP_NAME}.sha256"
+          shasum -a 256 -c "${DMG_NAME}.sha256"
+          ls -lh "ZaiDrama-${APP_VERSION}-universal."* latest-mac.yml
 
       - name: Upload macOS Electron release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -226,10 +232,10 @@ jobs:
           name: electron-mac-${{ inputs.mode }}-${{ inputs.source_sha }}
           retention-days: 7
           path: |
-            private-source/desktop/electron/release/ZaiDrama-universal.zip
-            private-source/desktop/electron/release/ZaiDrama-universal.zip.sha256
-            private-source/desktop/electron/release/ZaiDrama-universal.dmg
-            private-source/desktop/electron/release/ZaiDrama-universal.dmg.sha256
+            private-source/desktop/electron/release/ZaiDrama-*-universal.zip
+            private-source/desktop/electron/release/ZaiDrama-*-universal.zip.sha256
+            private-source/desktop/electron/release/ZaiDrama-*-universal.dmg
+            private-source/desktop/electron/release/ZaiDrama-*-universal.dmg.sha256
             private-source/desktop/electron/release/latest-mac.yml
           if-no-files-found: error
 
@@ -253,6 +259,9 @@ jobs:
           fi
           command -v aws >/dev/null || brew install awscli
 
+          ZIP_NAME="ZaiDrama-${APP_VERSION}-universal.zip"
+          DMG_NAME="ZaiDrama-${APP_VERSION}-universal.dmg"
+
           upload() {
             local src="$1" key="$2" ctype="$3" ccontrol="$4"
             aws s3 cp "$src" "s3://${R2_BUCKET}/${key}" \
@@ -262,20 +271,16 @@ jobs:
               --no-progress
           }
 
-          # 1. Archive versioned copies for rollback/audit
-          upload "ZaiDrama-universal.dmg" "macos/${APP_VERSION}/ZaiDrama-universal.dmg" "application/x-apple-diskimage" "public, max-age=31536000, immutable"
-          upload "ZaiDrama-universal.dmg.sha256" "macos/${APP_VERSION}/ZaiDrama-universal.dmg.sha256" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
-          upload "ZaiDrama-universal.zip" "macos/${APP_VERSION}/ZaiDrama-universal.zip" "application/zip" "public, max-age=31536000, immutable"
-          upload "ZaiDrama-universal.zip.sha256" "macos/${APP_VERSION}/ZaiDrama-universal.zip.sha256" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+          # 1. Publish immutable versioned binaries under macos/ FIRST
+          upload "$DMG_NAME" "macos/${DMG_NAME}" "application/x-apple-diskimage" "public, max-age=31536000, immutable"
+          upload "${DMG_NAME}.sha256" "macos/${DMG_NAME}.sha256" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+          upload "$ZIP_NAME" "macos/${ZIP_NAME}" "application/zip" "public, max-age=31536000, immutable"
+          upload "${ZIP_NAME}.sha256" "macos/${ZIP_NAME}.sha256" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+
+          # 2. Archive manifest under macos/${APP_VERSION}/ for instant rollback/audit
           upload "latest-mac.yml" "macos/${APP_VERSION}/latest-mac.yml" "text/yaml; charset=utf-8" "public, max-age=31536000, immutable"
 
-          # 2. Publish binaries to macos/ root FIRST
-          upload "ZaiDrama-universal.dmg" "macos/ZaiDrama-universal.dmg" "application/x-apple-diskimage" "public, max-age=300"
-          upload "ZaiDrama-universal.dmg.sha256" "macos/ZaiDrama-universal.dmg.sha256" "text/plain; charset=utf-8" "public, max-age=300"
-          upload "ZaiDrama-universal.zip" "macos/ZaiDrama-universal.zip" "application/zip" "public, max-age=300"
-          upload "ZaiDrama-universal.zip.sha256" "macos/ZaiDrama-universal.zip.sha256" "text/plain; charset=utf-8" "public, max-age=300"
-
-          # 3. Publish latest-mac.yml LAST with no-cache so electron-updater sees the new version atomically
+          # 3. Publish latest-mac.yml LAST with no-cache so electron-updater & redirects see the new version atomically
           upload "latest-mac.yml" "macos/latest-mac.yml" "text/yaml; charset=utf-8" "no-cache, no-store, must-revalidate"
 
           # 4. Verify live R2 manifest matches uploaded bytes
@@ -286,10 +291,10 @@ jobs:
             echo "### macOS Electron v${APP_VERSION} published to R2"
             echo ""
             echo "- Source SHA: \`${SOURCE_SHA}\`"
-            echo "- Direct DMG: https://dl.zaidrama.com/macos/ZaiDrama-universal.dmg"
-            echo "- Auto-update ZIP: https://dl.zaidrama.com/macos/ZaiDrama-universal.zip"
+            echo "- Direct DMG: https://dl.zaidrama.com/macos/${DMG_NAME}"
+            echo "- Auto-update ZIP: https://dl.zaidrama.com/macos/${ZIP_NAME}"
             echo "- Manifest: https://dl.zaidrama.com/macos/latest-mac.yml"
-            echo "- Archive: \`macos/${APP_VERSION}/\`"
+            echo "- Manifest archive: \`macos/${APP_VERSION}/\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup private source checkout

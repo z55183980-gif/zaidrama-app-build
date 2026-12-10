@@ -126,14 +126,15 @@ jobs:
         working-directory: private-source/desktop/electron
         run: |
           set -euo pipefail
+          INSTALLER="ZaiDrama-Setup-${APP_VERSION}.exe"
           pnpm run pack:win
-          test -f release/ZaiDrama-Setup.exe
-          test -f release/ZaiDrama-Setup.exe.blockmap
+          test -f "release/${INSTALLER}"
+          test -f "release/${INSTALLER}.blockmap"
           test -f release/latest.yml
           (
             cd release
-            sha256sum ZaiDrama-Setup.exe > ZaiDrama-Setup.exe.sha256
-            sha256sum --check ZaiDrama-Setup.exe.sha256
+            sha256sum "$INSTALLER" > "${INSTALLER}.sha256"
+            sha256sum --check "${INSTALLER}.sha256"
           )
           node scripts/sign-update-manifest.mjs \
             --manifest release/latest.yml \
@@ -155,7 +156,7 @@ jobs:
             --expect-version "$APP_VERSION" \
             --out release/latest.yml.sig
           test -s release/latest.yml.sig
-          ls -lh release/ZaiDrama-Setup.exe* release/latest.yml*
+          ls -lh "release/ZaiDrama-Setup-${APP_VERSION}.exe"* release/latest.yml*
 
       - name: Upload Windows Electron release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -163,9 +164,9 @@ jobs:
           name: electron-win-${{ inputs.mode }}-${{ inputs.source_sha }}
           retention-days: 7
           path: |
-            private-source/desktop/electron/release/ZaiDrama-Setup.exe
-            private-source/desktop/electron/release/ZaiDrama-Setup.exe.sha256
-            private-source/desktop/electron/release/ZaiDrama-Setup.exe.blockmap
+            private-source/desktop/electron/release/ZaiDrama-Setup-*.exe
+            private-source/desktop/electron/release/ZaiDrama-Setup-*.exe.sha256
+            private-source/desktop/electron/release/ZaiDrama-Setup-*.exe.blockmap
             private-source/desktop/electron/release/latest.yml
             private-source/desktop/electron/release/latest.yml.sig
           if-no-files-found: warn
@@ -189,6 +190,8 @@ jobs:
             exit 1
           fi
 
+          INSTALLER="ZaiDrama-Setup-${APP_VERSION}.exe"
+
           upload() {
             local src="$1" key="$2" ctype="$3" ccontrol="$4"
             aws s3 cp "$src" "s3://${R2_BUCKET}/${key}" \
@@ -198,19 +201,16 @@ jobs:
               --no-progress
           }
 
-          # 1. Archive versioned copies for rollback/audit
-          upload "ZaiDrama-Setup.exe" "windows/${APP_VERSION}/ZaiDrama-Setup.exe" "application/vnd.microsoft.portable-executable" "public, max-age=31536000, immutable"
-          upload "ZaiDrama-Setup.exe.blockmap" "windows/${APP_VERSION}/ZaiDrama-Setup.exe.blockmap" "application/octet-stream" "public, max-age=31536000, immutable"
-          upload "ZaiDrama-Setup.exe.sha256" "windows/${APP_VERSION}/ZaiDrama-Setup.exe.sha256" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+          # 1. Publish immutable versioned installer & blockmap under windows/ FIRST
+          upload "$INSTALLER" "windows/${INSTALLER}" "application/vnd.microsoft.portable-executable" "public, max-age=31536000, immutable"
+          upload "${INSTALLER}.blockmap" "windows/${INSTALLER}.blockmap" "application/octet-stream" "public, max-age=31536000, immutable"
+          upload "${INSTALLER}.sha256" "windows/${INSTALLER}.sha256" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
+
+          # 2. Archive manifest + signature under windows/${APP_VERSION}/ for instant rollback/audit
           upload "latest.yml.sig" "windows/${APP_VERSION}/latest.yml.sig" "text/plain; charset=utf-8" "public, max-age=31536000, immutable"
           upload "latest.yml" "windows/${APP_VERSION}/latest.yml" "text/yaml; charset=utf-8" "public, max-age=31536000, immutable"
 
-          # 2. Publish installer & blockmap to windows/ root FIRST
-          upload "ZaiDrama-Setup.exe" "windows/ZaiDrama-Setup.exe" "application/vnd.microsoft.portable-executable" "public, max-age=300"
-          upload "ZaiDrama-Setup.exe.blockmap" "windows/ZaiDrama-Setup.exe.blockmap" "application/octet-stream" "public, max-age=300"
-          upload "ZaiDrama-Setup.exe.sha256" "windows/ZaiDrama-Setup.exe.sha256" "text/plain; charset=utf-8" "public, max-age=300"
-
-          # 3. Publish latest.yml.sig THEN latest.yml LAST with no-cache so updater verification is atomic
+          # 3. Publish latest.yml.sig THEN latest.yml LAST with no-cache so updater & redirect verification is atomic
           upload "latest.yml.sig" "windows/latest.yml.sig" "text/plain; charset=utf-8" "no-cache, no-store, must-revalidate"
           upload "latest.yml" "windows/latest.yml" "text/yaml; charset=utf-8" "no-cache, no-store, must-revalidate"
 
@@ -224,10 +224,10 @@ jobs:
             echo "### Windows Electron v${APP_VERSION} published to R2"
             echo ""
             echo "- Source SHA: \`${SOURCE_SHA}\`"
-            echo "- Direct installer: https://dl.zaidrama.com/windows/ZaiDrama-Setup.exe"
+            echo "- Direct installer: https://dl.zaidrama.com/windows/${INSTALLER}"
             echo "- Manifest: https://dl.zaidrama.com/windows/latest.yml"
             echo "- Signature: https://dl.zaidrama.com/windows/latest.yml.sig"
-            echo "- Archive: \`windows/${APP_VERSION}/\`"
+            echo "- Manifest archive: \`windows/${APP_VERSION}/\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Cleanup private source checkout
