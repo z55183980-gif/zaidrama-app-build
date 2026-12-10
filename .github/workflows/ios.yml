@@ -109,8 +109,8 @@ jobs:
         PRIVATE
         then
           echo '::error::Native tests failed; read the encrypted diagnostics.'
-          # Failing test locations and assertion messages only.
-          echo '--- test failures ---'; grep -E '(^|/)[^ :]+:[0-9]+(:[0-9]+)?: (fatal )?error: |^error: ' "$RUNNER_TEMP/native-tests.log" | sed -e "s|$GITHUB_WORKSPACE/private-source/||g" -e 's|^.*/ios/|ios/|' | cut -c1-400 | sort -u | head -200 || true
+          # Failing test locations, assertion messages, and timeout/crash summaries only (no source lines).
+          echo '--- test failures ---'; grep -E "(^|/)[^ :]+:[0-9]+(:[0-9]+)?: (fatal )?error: |^error: |Test Case '.*' failed|Restarting after|exceeded execution time|\*\* TEST FAILED \*\*|xcodebuild: error:" "$RUNNER_TEMP/native-tests.log" | sed -e "s|$GITHUB_WORKSPACE/private-source/||g" -e 's|^.*/ios/|ios/|' | cut -c1-400 | sort -u | head -200 || true
           exit 1
         fi
     - name: Encrypt failure diagnostics
