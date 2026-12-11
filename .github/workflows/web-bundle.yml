@@ -1,7 +1,9 @@
 name: Desktop Web Bundle OTA publish (R2)
-run-name: Desktop Web Bundle ${{ inputs.mode }} · ${{ inputs.source_sha }}
+run-name: Desktop Web Bundle ${{ github.event_name == 'repository_dispatch' && 'release' || inputs.mode }} · ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.source_sha || inputs.source_sha }}
 
 'on':
+  repository_dispatch:
+    types: [desktop-web-bundle-release]
   workflow_dispatch:
     inputs:
       source_sha:
@@ -23,19 +25,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-web-bundle-${{ inputs.mode }}
+  group: desktop-web-bundle-${{ github.event_name == 'repository_dispatch' && 'release' || inputs.mode }}
   cancel-in-progress: false
 
 jobs:
   web-bundle:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.AUTO_WEB_BUNDLE != 'false')
     runs-on: ubuntu-latest
     environment: appstore
     timeout-minutes: 25
     env:
-      SOURCE_SHA: ${{ inputs.source_sha }}
-      MODE: ${{ inputs.mode }}
-      MIN_SHELL_VERSION_INPUT: ${{ inputs.min_shell_version }}
+      SOURCE_SHA: ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.source_sha || inputs.source_sha }}
+      MODE: ${{ github.event_name == 'repository_dispatch' && 'release' || inputs.mode }}
+      MIN_SHELL_VERSION_INPUT: ${{ github.event_name == 'repository_dispatch' && (github.event.client_payload.min_shell_version || '') || inputs.min_shell_version }}
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     steps:
       - name: Validate request
@@ -48,11 +50,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: z55183980-gif/zaidrama
-          ref: ${{ inputs.mode == 'release' && 'refs/heads/main' || inputs.source_sha }}
+          ref: ${{ (github.event_name == 'repository_dispatch' || inputs.mode == 'release') && 'refs/heads/main' || inputs.source_sha }}
           path: private-source
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'repository_dispatch' && 20 || 1 }}
           show-progress: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
@@ -64,9 +66,21 @@ jobs:
 
       - name: Verify source SHA and resolve versions
         working-directory: private-source
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [[ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ]]; then
+          if [[ "$EVENT_NAME" == "repository_dispatch" ]]; then
+            # 自动联动时，允许 main 在部署窗口内继续推进（例如纯 iOS 提交），但必须确认该 SHA 确属 main 历史，
+            # 并检出与线上刚部署后端严格一致的那个 commit。
+            if ! git merge-base --is-ancestor "$SOURCE_SHA" HEAD; then
+              echo "::error::Source SHA ${SOURCE_SHA} is not an ancestor of private main."
+              exit 1
+            fi
+            if [[ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ]]; then
+              git checkout --quiet --detach "$SOURCE_SHA"
+            fi
+          elif [[ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ]]; then
             echo '::error::Source SHA mismatch. Release must match current private main.'
             exit 1
           fi
@@ -96,7 +110,7 @@ jobs:
           test -f dist/index.html
 
       - name: Pack web bundle (QA unsigned)
-        if: inputs.mode == 'qa'
+        if: env.MODE == 'qa'
         working-directory: private-source/desktop/electron
         run: |
           set -euo pipefail
@@ -110,7 +124,7 @@ jobs:
           ls -lh release/web-bundle/
 
       - name: Pack and Ed25519-sign web bundle (release)
-        if: inputs.mode == 'release'
+        if: env.MODE == 'release'
         working-directory: private-source/desktop/electron
         env:
           ZAIDRAMA_UPDATE_SIGNING_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
@@ -127,7 +141,7 @@ jobs:
           ls -lh release/web-bundle/
 
       - name: Publish signed web bundle to Cloudflare R2
-        if: inputs.mode == 'release'
+        if: env.MODE == 'release'
         working-directory: private-source/desktop/electron/release/web-bundle
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT || vars.R2_ENDPOINT }}
@@ -146,6 +160,15 @@ jobs:
           fi
 
           archive_file="$(node -p 'require("./manifest.json").file')"
+          local_sha256="$(node -p 'require("./manifest.json").sha256')"
+          if curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/web/manifest.json?t=$(date +%s)" -o "$RUNNER_TEMP/existing-manifest.json" 2>/dev/null; then
+            live_bundle_id="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).bundleId || ""' "$RUNNER_TEMP/existing-manifest.json" 2>/dev/null || true)"
+            live_sha256="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).sha256 || ""' "$RUNNER_TEMP/existing-manifest.json" 2>/dev/null || true)"
+            if [[ "$live_bundle_id" == "$BUNDLE_ID" && "$live_sha256" == "$local_sha256" ]]; then
+              echo "Desktop web bundle ${BUNDLE_ID} is already live on R2; skipping redundant upload."
+              exit 0
+            fi
+          fi
 
           upload() {
             local src="$1" key="$2" ctype="$3" ccontrol="$4"
