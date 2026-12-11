@@ -213,6 +213,8 @@ jobs:
             yml = yml.replace(zipRe, `$1${sha512}$2${size}`);
             yml = yml.replace(dmgRe, `$1${dmgSha512}$2${dmgSize}`);
             yml = yml.replace(pathRe, `$1${sha512}`);
+            // Repacked ZIP/DMG after notarization stapling invalidates pre-staple blockMapSize entries.
+            yml = yml.replace(/^\s+blockMapSize:\s*\d+\n/gm, "");
             fs.writeFileSync("release/latest-mac.yml", yml, "utf8");
             console.log(yml);
           '
