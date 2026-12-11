@@ -16,7 +16,7 @@ run-name: Desktop Web Bundle ${{ github.event_name == 'repository_dispatch' && '
         options: [qa, release]
         default: qa
       min_shell_version:
-        description: Minimum Electron shell version allowed to consume this web bundle (blank = package.json version)
+        description: Minimum Electron shell version allowed to consume this web bundle (blank = package.json minWebBundleShellVersion || version)
         type: string
         required: false
         default: ""
@@ -54,7 +54,7 @@ jobs:
           path: private-source
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'repository_dispatch' && 20 || 1 }}
+          fetch-depth: ${{ github.event_name == 'repository_dispatch' && 100 || 1 }}
           show-progress: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
@@ -85,7 +85,7 @@ jobs:
             exit 1
           fi
           fe_version="$(node -p 'require("./frontend/package.json").version')"
-          shell_version="$(node -p 'require("./desktop/electron/package.json").version')"
+          shell_version="$(node -p 'const p = require("./desktop/electron/package.json"); p.minWebBundleShellVersion || p.version')"
           min_shell="${MIN_SHELL_VERSION_INPUT:-$shell_version}"
           bundle_id="${fe_version}-${SOURCE_SHA:0:8}"
           echo "FE_VERSION=$fe_version" >> "$GITHUB_ENV"

@@ -13,9 +13,10 @@ run-name: Android update · v${{ inputs.version }}+${{ inputs.build }}
         type: string
         required: true
       apk_url:
-        description: Public HTTPS URL of ZaiDrama-<version>.apk (with .sha256 sidecar)
+        description: Public HTTPS URL of ZaiDrama-<version>.apk (blank = https://dl.zaidrama.com/android/<version>/ZaiDrama-<version>.apk)
         type: string
-        required: true
+        required: false
+        default: ''
       notes_zh:
         description: Release notes (Simplified Chinese)
         type: string
@@ -58,7 +59,13 @@ jobs:
           set -euo pipefail
           [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]]
           [[ "$BUILD" =~ ^[1-9][0-9]{0,8}$ ]]
-          [[ "$APK_URL" == https://* ]]
+          expected_url="https://dl.zaidrama.com/android/${VERSION}/ZaiDrama-${VERSION}.apk"
+          resolved_url="${APK_URL:-$expected_url}"
+          if [[ "$resolved_url" != "$expected_url" ]]; then
+            echo "::error::apk_url must equal ${expected_url} (matching server signed_release.py), got: ${resolved_url}"
+            exit 1
+          fi
+          echo "RESOLVED_APK_URL=$resolved_url" >> "$GITHUB_ENV"
 
       - name: Fetch manifest signer from private source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -79,8 +86,8 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/android"
           name="ZaiDrama-${VERSION}.apk"
-          curl -fsSL "$APK_URL" -o "$RUNNER_TEMP/android/$name"
-          curl -fsSL "${APK_URL}.sha256" -o "$RUNNER_TEMP/android/${name}.sha256"
+          curl -fsSL --proto '=https' "$RESOLVED_APK_URL" -o "$RUNNER_TEMP/android/$name"
+          curl -fsSL --proto '=https' "${RESOLVED_APK_URL}.sha256" -o "$RUNNER_TEMP/android/${name}.sha256"
           (cd "$RUNNER_TEMP/android" && sha256sum --check "${name}.sha256")
 
       - name: Sign android-latest.json
@@ -95,14 +102,48 @@ jobs:
             --output "$RUNNER_TEMP/android/android-latest.json" \
             --version "$VERSION" \
             --build "$BUILD" \
-            --url "$APK_URL" \
+            --url "$RESOLVED_APK_URL" \
             --notes "$NOTES_ZH" \
             --notes-zh "$NOTES_ZH" \
             --notes-zh-hk "$NOTES_ZH_HK" \
             --notes-en "$NOTES_EN"
           cat "$RUNNER_TEMP/android/android-latest.json"
 
-      - name: Upload android-latest.json to the latest public release
+      - name: Publish signed Android manifest to Cloudflare R2 (primary feed)
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT || vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET || vars.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: WHEN_REQUIRED
+          AWS_RESPONSE_CHECKSUM_VALIDATION: WHEN_REQUIRED
+        run: |
+          set -euo pipefail
+          if [[ -z "${R2_ENDPOINT:-}" || -z "${R2_BUCKET:-}" || -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+            echo "::error::Missing R2 configuration in environment 'appstore'."
+            exit 1
+          fi
+          manifest="$RUNNER_TEMP/android/android-latest.json"
+          upload() {
+            local src="$1" key="$2" ccontrol="$3"
+            aws s3 cp "$src" "s3://${R2_BUCKET}/${key}" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --content-type "application/json; charset=utf-8" \
+              --cache-control "$ccontrol" \
+              --no-progress
+          }
+          # 1. 版本归档清单先上传，再原子更新主入口 android/latest.json
+          upload "$manifest" "android/${VERSION}/latest.json" "public, max-age=31536000, immutable"
+          upload "$manifest" "android/latest.json" "no-cache, no-store, must-revalidate"
+
+          # 2. 线上字节级校验
+          curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/android/latest.json?t=$(date +%s)" -o "$RUNNER_TEMP/live-android-latest.json"
+          cmp -s "$manifest" "$RUNNER_TEMP/live-android-latest.json"
+          echo "Published and verified https://dl.zaidrama.com/android/latest.json"
+
+      - name: Mirror android-latest.json to the latest GitHub Release (fallback feed)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -110,8 +151,8 @@ jobs:
           set -euo pipefail
           latest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
           if [[ -z "$latest" ]]; then
-            echo "No latest release found in $GH_REPO" >&2
-            exit 1
+            echo "::warning::No latest GitHub release found in $GH_REPO; skipped fallback mirror (R2 primary feed is live)."
+            exit 0
           fi
           gh release upload "$latest" "$RUNNER_TEMP/android/android-latest.json" --clobber
-          echo "Uploaded android-latest.json to release $latest"
+          echo "Mirrored android-latest.json to GitHub release $latest"

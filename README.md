@@ -1,61 +1,48 @@
 # ZaiDrama app build runner
 
-This repository hosts manual Apple-platform builds for ZaiDrama. The iOS workflow fetches `ios/` and `frontend/public/brand/`
-from the private ZaiDrama repository using a read-only deploy key. Source code,
-IPAs, signing material and plain build logs are never published here. The
-public log reports stage results and, when validation, compilation or tests
-fail, only the error locations and messages (`path:line:col: error: message`,
-paths relative to the source root; no source lines). Full logs are saved as an
-artifact encrypted to `DIAGNOSTICS_PUBLIC_CERT` and kept for one day. The
-protected `appstore` environment permits only `main`.
+This public repository hosts signed client builds and update-feed publishers for ZaiDrama (iOS, macOS Electron, Windows Electron, Desktop Web Bundle OTA, and Android update manifest). Workflows check out only the required subdirectories from the private `z55183980-gif/zaidrama` repository using a read-only deploy key (`SOURCE_DEPLOY_KEY`). Source code, signing material, and raw build logs are never published here; failure diagnostics are encrypted to `DIAGNOSTICS_PUBLIC_CERT` and retained for one day. The protected `appstore` environment permits only `main`.
 
-Dispatch `ios.yml` on `main` with a full 40-character `source_sha` (any branch
-commit of the private source):
+## Required `appstore` environment configuration
 
-- `upload_testflight` off, `ui_preview` off: regenerate and check the Xcode
-  project, compile for the simulator and run the XCTest suite.
-- `upload_testflight` on: the above, then sign, archive and upload to TestFlight.
-- `ui_preview` on: sign and upload at once, without tests. For checking how
-  screens look; not a release candidate.
+- **Source & diagnostics**: `SOURCE_DEPLOY_KEY` (secret), `DIAGNOSTICS_PUBLIC_CERT` (var)
+- **Cloudflare R2 (`https://dl.zaidrama.com`)**: `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`
+- **Update manifest Ed25519 signing**: `SPARKLE_PRIVATE_KEY` (shared Ed25519 private seed used to sign `latest.yml.sig`, `latest-mac.yml.sig`, `web/manifest.json.sig`, and `android/latest.json`)
+- **Apple (iOS + macOS)**: `APPSTORE_ISSUER_ID`, `APPSTORE_API_KEY_ID`, `APPSTORE_API_PRIVATE_KEY`, plus iOS signing (`IOS_*`) and macOS Developer ID (`MACOS_DEVELOPER_ID_P12_*`)
+- **Windows code signing**: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, Azure Trusted Signing vars (`AZURE_TRUSTED_SIGNING_*`)
 
-Build numbers start at `100.x.y`, above the retired Expo / React Native builds
-(`<run>.<attempt>`, last `26.1`) that used the same bundle identifier. The
-marketing version defaults to `1.0.0` and can be set with the
-`IOS_NATIVE_MARKETING_VERSION` variable. Uploaded builds are added to the
-TestFlight groups named in `TESTFLIGHT_GROUPS` (empty means every group).
-Real-device behavior and visual acceptance require human testing in TestFlight.
+## iOS (`ios.yml`)
 
-## macOS desktop
+Dispatch `ios.yml` on `main` with a full 40-character `source_sha` (any branch commit of the private source):
 
-Run `macos.yml` on this repository’s `main` and supply a lowercase, full `source_sha` from the private ZaiDrama repository. The same protected `appstore` environment supplies the read-only source deploy key and the diagnostics recipient’s public certificate. QA accepts reviewed private branch commits. Both modes run the macOS XCTest suites, build an Intel and Apple silicon application, verify the ZIP and open the packaged workspace through LaunchServices.
+- `upload_testflight` off, `ui_preview` off: regenerate and verify the Xcode project, compile for simulator, and run XCTest.
+- `upload_testflight` on: the above, then sign, archive, upload to TestFlight, and distribute to `TESTFLIGHT_GROUPS` (empty = all groups).
+- `ui_preview` on: sign and upload immediately without running tests (for visual inspection; not a release candidate).
 
-- `qa` builds with an ad hoc signature and does not load signing credentials.
-- `release` requires the input SHA to match the current private `main`. It additionally loads `MACOS_DEVELOPER_ID_P12_BASE64` and `MACOS_DEVELOPER_ID_P12_PASSWORD` from `appstore` and uses the team’s existing App Store Connect key for notarization. The final archive must pass stapler, Gatekeeper and clean launch checks.
+Build numbers start at `100.x.y` (above retired Expo builds). The marketing version defaults to `1.0.0` and is controlled by `IOS_NATIVE_MARKETING_VERSION`.
 
-```sh
-gh workflow run macos.yml -R z55183980-gif/zaidrama-app-build --ref main -f source_sha="$SOURCE_SHA" -f mode=qa
-```
+## Desktop installers — Windows (`windows.yml`) & macOS (`macos.yml`)
 
-After a successful run, download the `mac-<mode>-<sha>` artifact. Use the private key corresponding to the environment’s `DIAGNOSTICS_PUBLIC_CERT`. The decrypted tar contains the application ZIP, its SHA-256 checksum, the source SHA and, for a release, the notarization receipt. Failed builds provide a separate encrypted gzip-compressed tar of diagnostics. The private key stays with its holder.
+ZaiDrama desktop uses **Electron** (`desktop/electron/` in the private repository) with bundled frontend assets (`resources/web`) and `electron-updater` over Cloudflare R2 (`https://dl.zaidrama.com/`).
 
-```sh
-gh run download "$RUN_ID" -R z55183980-gif/zaidrama-app-build -n "mac-$MODE-$SOURCE_SHA" -D result
-openssl smime -decrypt -inform DER -binary -in result/mac-package.enc -inkey "$RECIPIENT_KEY" -out result/mac-package.tar
-tar -xf result/mac-package.tar -C result
-(cd result && shasum -a 256 -c ./*.zip.sha256)
-```
+- **`windows.yml`** (`workflow_dispatch`, `mode = qa | release`): builds `frontend/dist` + Electron shell, runs Vitest + Playwright smoke tests, packages NSIS installer (`ZaiDrama-Setup-<version>.exe`), Azure-signs in `release` mode, generates Ed25519-signed `latest.yml` + `latest.yml.sig`, and uploads versioned files + live feed to `https://dl.zaidrama.com/windows/`.
+- **`macos.yml`** (`workflow_dispatch`, `mode = qa | release`): builds universal (arm64 + x64) Electron `.dmg` and `.zip`, signs with Developer ID and notarizes via App Store Connect API in `release` mode, generates Ed25519-signed `latest-mac.yml` + `latest-mac.yml.sig`, and publishes to `https://dl.zaidrama.com/macos/`.
+- In `release` mode, `source_sha` must match the current private `main`. `qa` mode runs unsigned / ad-hoc builds and does not publish to R2.
+- Only run `windows.yml` / `macos.yml` when `desktop/electron/` shell code or Electron version changes. Pure frontend updates ship via Web Bundle OTA below.
 
-After verifying a notarized Mac release, the release workflow signs its Sparkle appcast using the
-protected appstore environment's SPARKLE_PRIVATE_KEY. The public GitHub Release contains the signed
-universal ZIP and appcast.xml. The official site redirects /downloads/macos/ZaiDrama.zip and
-/downloads/macos/appcast.xml to the latest public release. QA builds do not publish releases.
+## Desktop Web Bundle OTA (`web-bundle.yml`)
 
-## Update feeds
+- Triggered automatically via `repository_dispatch` (`desktop-web-bundle-release`) from `ourzai-platform/.github/workflows/release.yml` whenever `zaidrama` deploys a commit affecting `frontend/` (or web-bundle inputs), or manually via `workflow_dispatch` (`mode = qa | release`).
+- Checks out the exact `source_sha` (verifying ancestry on `main`), builds `frontend/dist`, runs `desktop/electron/scripts/pack-web-bundle.mjs`, Ed25519-signs `manifest.json` -> `manifest.json.sig`, and atomically publishes to `https://dl.zaidrama.com/web/`:
+  1. `web/web-<bundleId>.tar.gz` (`Cache-Control: public, max-age=31536000, immutable`)
+  2. `web/manifest.json.sig` and `web/manifest.json` (`Cache-Control: no-cache, no-store, must-revalidate`)
+- `minShellVersion` defaults to `desktop/electron/package.json`'s `minWebBundleShellVersion` (falling back to `version`), so bumping shell `version` on `main` does not lock existing desktop installations out of frontend OTA.
+- Pause auto-OTA without blocking manual runs via repo variable `AUTO_WEB_BUNDLE=false`.
 
-`windows-update.yml` and `android-update.yml` run on Ubuntu. They download an installer that is already
-published, check its `.sha256`, sign `windows-latest.json` / `android-latest.json` with `SPARKLE_PRIVATE_KEY`
-(the key shared with the macOS appcast) and attach the feed to this repository's latest release. Released
-clients read the feeds from `releases/latest/download/`, so keep this repository public.
+## Android update manifest (`android-update.yml`)
 
-This repository was named `zaidrama-ios-build` until 2026-12-02; GitHub redirects the old URLs, which
-shipped clients still use as their fallback feed. Never create a new repository with the old name.
+- Manual `workflow_dispatch` with `version`, `build`, optional `apk_url` (defaults to and must equal `https://dl.zaidrama.com/android/<version>/ZaiDrama-<version>.apk`), and localized release notes.
+- Downloads and verifies `<apk_url>` against `<apk_url>.sha256`, signs the update manifest with `SPARKLE_PRIVATE_KEY` using `android/scripts/make_update_manifest.py`, publishes to Cloudflare R2 primary feed (`android/<version>/latest.json` immutable + `android/latest.json` no-cache) with byte-for-byte live verification, and mirrors `android-latest.json` to the latest GitHub Release as a fallback feed.
+
+---
+
+> Note: This repository was named `zaidrama-ios-build` until 2026-12-02; GitHub redirects the old URLs, which older shipped clients may still reference as a fallback. Keep this repository public and never create a new repository with the old name.
