@@ -114,12 +114,20 @@ jobs:
         working-directory: private-source/desktop/electron
         run: |
           set -euo pipefail
+          meta_flags=()
+          if grep -q -- '--require-content-key' scripts/pack-web-bundle.mjs; then
+            meta_flags+=(--require-content-key)
+          fi
+          if grep -q -- '--require-source-committed-at' scripts/pack-web-bundle.mjs; then
+            meta_flags+=(--require-source-committed-at)
+          fi
           node scripts/pack-web-bundle.mjs \
             --dist ../../frontend/dist \
             --out-dir release/web-bundle \
             --bundle-id "$BUNDLE_ID" \
             --version "$FE_VERSION" \
             --min-shell-version "$MIN_SHELL_VERSION" \
+            "${meta_flags[@]}" \
             --unsigned
           ls -lh release/web-bundle/
 
@@ -131,12 +139,20 @@ jobs:
         run: |
           set -euo pipefail
           : "${ZAIDRAMA_UPDATE_SIGNING_KEY:?Missing SPARKLE_PRIVATE_KEY in appstore environment}"
+          meta_flags=()
+          if grep -q -- '--require-content-key' scripts/pack-web-bundle.mjs; then
+            meta_flags+=(--require-content-key)
+          fi
+          if grep -q -- '--require-source-committed-at' scripts/pack-web-bundle.mjs; then
+            meta_flags+=(--require-source-committed-at)
+          fi
           node scripts/pack-web-bundle.mjs \
             --dist ../../frontend/dist \
             --out-dir release/web-bundle \
             --bundle-id "$BUNDLE_ID" \
             --version "$FE_VERSION" \
-            --min-shell-version "$MIN_SHELL_VERSION"
+            --min-shell-version "$MIN_SHELL_VERSION" \
+            "${meta_flags[@]}"
           test -s release/web-bundle/manifest.json.sig
           ls -lh release/web-bundle/
 
@@ -161,11 +177,25 @@ jobs:
 
           archive_file="$(node -p 'require("./manifest.json").file')"
           local_sha256="$(node -p 'require("./manifest.json").sha256')"
+          local_content_key="$(node -p 'require("./manifest.json").contentKey || ""')"
+          local_source_committed_at="$(node -p 'require("./manifest.json").sourceCommittedAt || ""')"
+          local_min_shell="$(node -p 'require("./manifest.json").minShellVersion || ""')"
           if curl -fsSL --proto '=https' -H 'Cache-Control: no-cache' "https://dl.zaidrama.com/web/manifest.json?t=$(date +%s)" -o "$RUNNER_TEMP/existing-manifest.json" 2>/dev/null; then
             live_bundle_id="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).bundleId || ""' "$RUNNER_TEMP/existing-manifest.json" 2>/dev/null || true)"
             live_sha256="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).sha256 || ""' "$RUNNER_TEMP/existing-manifest.json" 2>/dev/null || true)"
-            if [[ "$live_bundle_id" == "$BUNDLE_ID" && "$live_sha256" == "$local_sha256" ]]; then
+            live_content_key="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).contentKey || ""' "$RUNNER_TEMP/existing-manifest.json" 2>/dev/null || true)"
+            live_source_committed_at="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).sourceCommittedAt || ""' "$RUNNER_TEMP/existing-manifest.json" 2>/dev/null || true)"
+            live_min_shell="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).minShellVersion || ""' "$RUNNER_TEMP/existing-manifest.json" 2>/dev/null || true)"
+            live_has_source_time="true"
+            if [[ -n "$local_source_committed_at" && -z "$live_source_committed_at" ]]; then
+              live_has_source_time="false"
+            fi
+            if [[ "$live_bundle_id" == "$BUNDLE_ID" && "$live_sha256" == "$local_sha256" && "$live_content_key" == "$local_content_key" && "$live_min_shell" == "$local_min_shell" && "$live_has_source_time" == "true" ]]; then
               echo "Desktop web bundle ${BUNDLE_ID} is already live on R2; skipping redundant upload."
+              exit 0
+            fi
+            if [[ -n "$local_content_key" && "$live_content_key" == "$local_content_key" && "$live_min_shell" == "$local_min_shell" && "$live_has_source_time" == "true" ]]; then
+              echo "Desktop web bundle contentKey ${local_content_key} is already live on R2 (${live_bundle_id}); skipping redundant upload."
               exit 0
             fi
           fi

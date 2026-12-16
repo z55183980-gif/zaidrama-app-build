@@ -115,12 +115,20 @@ jobs:
           pnpm test
           pnpm build
           if [[ "${HAS_WEB_BUNDLE:-false}" == "true" ]]; then
+            meta_flags=()
+            if grep -q -- '--require-content-key' scripts/pack-web-bundle.mjs; then
+              meta_flags+=(--require-content-key)
+            fi
+            if grep -q -- '--require-source-committed-at' scripts/pack-web-bundle.mjs; then
+              meta_flags+=(--require-source-committed-at)
+            fi
             node scripts/pack-web-bundle.mjs \
               --dist ../../frontend/dist \
               --out-dir "$RUNNER_TEMP/web-bundle-meta" \
               --bundle-id "${FE_VERSION}-${SOURCE_SHA:0:8}" \
               --version "$FE_VERSION" \
               --min-shell-version "$APP_VERSION" \
+              "${meta_flags[@]}" \
               --unsigned \
               --write-meta
           fi
