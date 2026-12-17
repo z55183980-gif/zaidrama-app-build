@@ -358,7 +358,7 @@ jobs:
 
         build_id = None
         for attempt in range(20):
-            status, builds = call("GET", "/builds?" + urllib.parse.urlencode({"filter[app]": app_id, "filter[version]": build_number, "limit": 5}))
+            status, builds = call("GET", "/builds?" + urllib.parse.urlencode({"filter[app]": app_id, "filter[version]": build_number, "sort": "-uploadedDate", "limit": 5}))
             if status == 200 and builds.get("data"):
                 item = builds["data"][0]
                 state = (item.get("attributes") or {}).get("processingState", "")
@@ -385,7 +385,7 @@ jobs:
             sys.exit(0)
 
         # Apple's relationship endpoint can lag briefly behind GET /builds (returning 404/5xx right after VALID).
-        waits = (10, 15, 20, 30, 30, 30, 30)
+        waits = (10, 15, 20, 30, 30, 30, 30, 45, 45, 60, 60, 60)
         for attempt in range(len(waits) + 1):
             status, body = call("POST", f"/builds/{build_id}/relationships/betaGroups",
                                 {"data": [{"type": "betaGroups", "id": group["id"]} for group in chosen]})
@@ -394,6 +394,13 @@ jobs:
             if status in (404, 429, 500, 502, 503, 504) and attempt < len(waits):
                 print(f"Adding build {build_number} to groups returned HTTP {status}, retrying in {waits[attempt]}s ({attempt + 1}/{len(waits)})...")
                 time.sleep(waits[attempt])
+                if status == 404:
+                    b_status, b_res = call("GET", "/builds?" + urllib.parse.urlencode({"filter[app]": app_id, "filter[version]": build_number, "sort": "-uploadedDate", "limit": 5}))
+                    if b_status == 200 and b_res.get("data"):
+                        refreshed = b_res["data"][0]["id"]
+                        if refreshed != build_id:
+                            print(f"Refreshed build_id from {build_id} to {refreshed}")
+                            build_id = refreshed
                 continue
             sys.exit(f"::error::Could not add build {build_number} to groups (HTTP {status}): {json.dumps(body)[:500]}")
         print(f"Build {build_number} added to: {', '.join(group['attributes']['name'] for group in chosen)}")
