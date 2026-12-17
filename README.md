@@ -19,7 +19,7 @@ Dispatch `ios.yml` on `main` with a full 40-character `source_sha` (any branch c
 - `upload_testflight` on: the above, then sign, archive, upload to TestFlight, and distribute to `TESTFLIGHT_GROUPS` (empty = all groups).
 - `ui_preview` on: sign and upload immediately without running tests (for visual inspection; not a release candidate).
 
-Build numbers start at `100.x.y` (above retired Expo builds). The marketing version defaults to `1.0.0` and is controlled by `IOS_NATIVE_MARKETING_VERSION`.
+Build numbers start at `100.x.y` (above retired Expo builds). The marketing version is read from `MARKETING_VERSION` in `ios/ZaiDrama.xcodeproj` (currently `2.0.1`) and can be overridden via `IOS_NATIVE_MARKETING_VERSION`.
 
 ## Desktop installers — Windows (`windows.yml`) & macOS (`macos.yml`)
 
