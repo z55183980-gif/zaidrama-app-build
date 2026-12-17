@@ -1,6 +1,6 @@
 # ZaiDrama app build runner
 
-This public repository hosts signed client builds and update-feed publishers for ZaiDrama (iOS, macOS Electron, Windows Electron, Desktop Web Bundle OTA, and Android update manifest). Workflows check out only the required subdirectories from the private `z55183980-gif/zaidrama` repository using a read-only deploy key (`SOURCE_DEPLOY_KEY`). Source code, signing material, and raw build logs are never published here; failure diagnostics are encrypted to `DIAGNOSTICS_PUBLIC_CERT` and retained for one day. The protected `appstore` environment permits only `main`.
+This public repository hosts signed client builds and update-feed publishers for ZaiDrama (iOS, macOS Electron, Windows Electron, Desktop Web Bundle OTA, and Android APK + update manifest). Workflows check out only the required subdirectories from the private `z55183980-gif/zaidrama` repository using a read-only deploy key (`SOURCE_DEPLOY_KEY`). Source code, signing material, and raw build logs are never published here; failure diagnostics are encrypted to `DIAGNOSTICS_PUBLIC_CERT` and retained for one day. The protected `appstore` environment permits only `main`.
 
 ## Required `appstore` environment configuration
 
@@ -9,6 +9,7 @@ This public repository hosts signed client builds and update-feed publishers for
 - **Update manifest Ed25519 signing**: `SPARKLE_PRIVATE_KEY` (shared Ed25519 private seed used to sign `latest.yml.sig`, `latest-mac.yml.sig`, `web/manifest.json.sig`, and `android/latest.json`)
 - **Apple (iOS + macOS)**: `APPSTORE_ISSUER_ID`, `APPSTORE_API_KEY_ID`, `APPSTORE_API_PRIVATE_KEY`, plus iOS signing (`IOS_*`) and macOS Developer ID (`MACOS_DEVELOPER_ID_P12_*`)
 - **Windows code signing**: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, Azure Trusted Signing vars (`AZURE_TRUSTED_SIGNING_*`)
+- **Android release signing**: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEY_ALIAS`, `ANDROID_STORE_PASSWORD`, `ANDROID_KEY_PASSWORD` (secrets), `ANDROID_CERT_SHA256` (var)
 
 ## iOS (`ios.yml`)
 
@@ -39,9 +40,16 @@ ZaiDrama desktop uses **Electron** (`desktop/electron/` in the private repositor
 - `minShellVersion` defaults to `desktop/electron/package.json`'s `minWebBundleShellVersion` (falling back to `version`), so bumping shell `version` on `main` does not lock existing desktop installations out of frontend OTA.
 - Pause auto-OTA without blocking manual runs via repo variable `AUTO_WEB_BUNDLE=false`.
 
+## Android APK build & release (`android.yml`)
+
+- End-to-end `workflow_dispatch` on `main` (`source_sha`, `mode = qa | release`, `publish_r2`, and localized release notes).
+- Checks out `/android/` from `z55183980-gif/zaidrama`, parses `versionName` and `versionCode` from `android/app/build.gradle.kts`, runs `./gradlew :app:testDirectDebugUnitTest`, and builds `:app:assembleDirectRelease`.
+- In `release` mode, decodes `ANDROID_KEYSTORE_BASE64` from the `appstore` environment, signs the APK, verifies the `apksigner` SHA-256 certificate digest against `ANDROID_CERT_SHA256`, uploads `ZaiDrama-<version>.apk` and `.sha256` to `https://dl.zaidrama.com/android/<version>/`, signs `android-latest.json` with `SPARKLE_PRIVATE_KEY`, publishes `android/<version>/latest.json` + `android/latest.json` to Cloudflare R2 with byte-level live verification, and mirrors `android-latest.json` to the latest GitHub Release.
+- In `release` mode, `source_sha` must match the current private `main`. `qa` mode runs tests and an unsigned release build without publishing to R2.
+
 ## Android update manifest (`android-update.yml`)
 
-- Manual `workflow_dispatch` with `version`, `build`, optional `apk_url` (defaults to and must equal `https://dl.zaidrama.com/android/<version>/ZaiDrama-<version>.apk`), and localized release notes.
+- Fallback manifest-only `workflow_dispatch` with `version`, `build`, optional `apk_url` (defaults to and must equal `https://dl.zaidrama.com/android/<version>/ZaiDrama-<version>.apk`), and localized release notes, for republishing `android/latest.json` without rebuilding the APK.
 - Downloads and verifies `<apk_url>` against `<apk_url>.sha256`, signs the update manifest with `SPARKLE_PRIVATE_KEY` using `android/scripts/make_update_manifest.py`, publishes to Cloudflare R2 primary feed (`android/<version>/latest.json` immutable + `android/latest.json` no-cache) with byte-for-byte live verification, and mirrors `android-latest.json` to the latest GitHub Release as a fallback feed.
 
 ---
