@@ -13,7 +13,8 @@ concurrency:
       source_sha:
         description: Full commit SHA from private ZaiDrama source
         type: string
-        required: true
+        required: false
+        default: ''
       upload_testflight:
         description: Upload to TestFlight after the tests pass
         type: boolean
@@ -22,15 +23,21 @@ concurrency:
         description: 'UI check: archive and upload at once, without tests. Not a release candidate'
         type: boolean
         default: false
+      existing_build_number:
+        description: Distribute an already-uploaded TestFlight build number without rebuilding
+        type: string
+        required: false
+        default: ''
 jobs:
   build:
     name: Build, test, and upload TestFlight
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    runs-on: ${{ inputs.existing_build_number != '' && 'ubuntu-latest' || 'macos-26' }}
     timeout-minutes: 60
     environment: appstore
     env:
       SOURCE_SHA: ${{ inputs.source_sha }}
+      EXISTING_BUILD_NUMBER: ${{ inputs.existing_build_number }}
       IOS_PROJECT: ios/ZaiDrama.xcodeproj
       IOS_SCHEME: ZaiDrama
       IOS_BUNDLE_ID: com.ourzai.zaidrama
@@ -41,11 +48,18 @@ jobs:
     - name: Validate requested revision
       run: |
         set -euo pipefail
-        if [[ ! "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        if [[ -n "${EXISTING_BUILD_NUMBER:-}" ]]; then
+          if [[ ! "$EXISTING_BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo '::error::Invalid existing_build_number format.'
+            exit 1
+          fi
+          echo "BUILD_NUMBER=$EXISTING_BUILD_NUMBER" >> "$GITHUB_ENV"
+        elif [[ ! "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
           echo '::error::A full 40-character commit SHA is required.'
           exit 1
         fi
     - name: Fetch private native source
+      if: ${{ inputs.existing_build_number == '' }}
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         persist-credentials: false
@@ -60,6 +74,7 @@ jobs:
           /frontend/public/brand/
         sparse-checkout-cone-mode: false
     - name: Verify source and generated project
+      if: ${{ inputs.existing_build_number == '' }}
       working-directory: private-source
       run: |
         if ! bash -euo pipefail <<'PRIVATE' > "$RUNNER_TEMP/native-verify.log" 2>&1
@@ -76,13 +91,13 @@ jobs:
           exit 1
         fi
     - name: Choose the simulator
-      if: ${{ !inputs.ui_preview }}
+      if: ${{ inputs.existing_build_number == '' && !inputs.ui_preview }}
       run: |
         set -euo pipefail
         device_id=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for v in d["devices"].values() for x in v if x["name"].startswith("iPhone")))')
         echo "SIMULATOR_ID=$device_id" >> "$GITHUB_ENV"
     - name: Compile application and tests
-      if: ${{ !inputs.ui_preview }}
+      if: ${{ inputs.existing_build_number == '' && !inputs.ui_preview }}
       working-directory: private-source
       run: |
         if ! xcodebuild -quiet build-for-testing -project "$IOS_PROJECT" -scheme "$IOS_SCHEME" \
@@ -96,7 +111,7 @@ jobs:
           exit 1
         fi
     - name: Run native tests
-      if: ${{ !inputs.ui_preview }}
+      if: ${{ inputs.existing_build_number == '' && !inputs.ui_preview }}
       working-directory: private-source
       run: |
         if ! bash -euo pipefail <<'PRIVATE' > "$RUNNER_TEMP/native-tests.log" 2>&1
@@ -116,7 +131,7 @@ jobs:
           exit 1
         fi
     - name: Install and validate signing material
-      if: ${{ inputs.upload_testflight || inputs.ui_preview }}
+      if: ${{ inputs.existing_build_number == '' && (inputs.upload_testflight || inputs.ui_preview) }}
       env:
         BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
         P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
@@ -167,7 +182,7 @@ jobs:
           exit 1
         fi
     - name: Archive and export application
-      if: ${{ inputs.upload_testflight || inputs.ui_preview }}
+      if: ${{ inputs.existing_build_number == '' && (inputs.upload_testflight || inputs.ui_preview) }}
       working-directory: private-source
       env:
         IOS_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
@@ -202,7 +217,7 @@ jobs:
           exit 1
         fi
     - name: Upload to TestFlight and wait for processing
-      if: ${{ inputs.upload_testflight || inputs.ui_preview }}
+      if: ${{ inputs.existing_build_number == '' && (inputs.upload_testflight || inputs.ui_preview) }}
       uses: apple-actions/upload-testflight-build@665328adbecbc3ad929d3da710696d928b8a7ba9
       with:
         app-path: ${{ env.IPA_PATH }}
@@ -210,9 +225,10 @@ jobs:
         issuer-id: ${{ vars.APPSTORE_ISSUER_ID }}
         api-key-id: ${{ vars.APPSTORE_API_KEY_ID }}
         api-private-key: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
+        uses-non-exempt-encryption: 'false'
         wait-for-processing: 'true'
     - name: Add build to TestFlight groups
-      if: ${{ inputs.upload_testflight || inputs.ui_preview }}
+      if: ${{ inputs.upload_testflight || inputs.ui_preview || inputs.existing_build_number != '' }}
       shell: bash
       env:
         ASC_ISSUER_ID: ${{ vars.APPSTORE_ISSUER_ID }}
@@ -227,7 +243,7 @@ jobs:
         # Adds the uploaded build to TestFlight beta groups so testers get it without manual steps.
         # TESTFLIGHT_GROUPS (repo variable, comma-separated names) limits the groups; empty means every group.
         # Groups that already receive all builds are skipped; external groups also get a beta review submission.
-        import json, os, sys, time, urllib.error, urllib.parse, urllib.request
+        import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
         import jwt
 
         API = "https://api.appstoreconnect.apple.com/v1"
@@ -248,77 +264,194 @@ jobs:
                     raw = response.read()
                     return response.status, json.loads(raw) if raw else {}
             except urllib.error.HTTPError as error:
-                return error.code, json.loads(error.read() or b"{}")
+                raw = error.read()
+                try:
+                    parsed = json.loads(raw or b"{}")
+                except ValueError:
+                    parsed = {"raw": raw.decode("utf-8", errors="replace")[:300]}
+                return error.code, parsed
+
+        def short_err(body):
+            errors = body.get("errors") if isinstance(body, dict) else None
+            if isinstance(errors, list) and errors:
+                first = errors[0] if isinstance(errors[0], dict) else {}
+                return f"code={first.get('code')} detail={first.get('detail') or first.get('title')}"[:300]
+            return json.dumps(body)[:300]
+
+        def query_build_once():
+            q_ios = {"filter[app]": app_id, "filter[version]": build_number, "filter[preReleaseVersion.platform]": "IOS", "sort": "-uploadedDate", "limit": 5}
+            st, res = call("GET", "/builds?" + urllib.parse.urlencode(q_ios))
+            if st == 200 and not res.get("data"):
+                q_any = {"filter[app]": app_id, "filter[version]": build_number, "sort": "-uploadedDate", "limit": 5}
+                st, res = call("GET", "/builds?" + urllib.parse.urlencode(q_any))
+            return st, res
+
+        def find_build():
+            for attempt in range(20):
+                st, builds = query_build_once()
+                if st == 200 and builds.get("data"):
+                    item = builds["data"][0]
+                    attrs = item.get("attributes") or {}
+                    state = attrs.get("processingState", "")
+                    if state in ("FAILED", "INVALID"):
+                        sys.exit(f"::error::Build {build_number} processing failed (state={state})")
+                    if state == "VALID":
+                        return item["id"], attrs
+                    print(f"Build {build_number} is still {state or 'processing'} (attempt {attempt + 1}/20)...")
+                time.sleep(15)
+            sys.exit(f"::error::Build {build_number} did not reach VALID state in App Store Connect")
+
+        def read_beta_detail(bid):
+            st, res = call("GET", f"/builds/{bid}/buildBetaDetail")
+            if st != 200 or not isinstance(res.get("data"), dict):
+                return st, {}
+            return st, res["data"].get("attributes") or {}
+
+        def is_ok_or_linked(st, body):
+            if st in (200, 204):
+                return True
+            if st in (409, 422):
+                text = json.dumps(body)
+                return bool(re.search(r"ENTITY_ERROR\.RELATIONSHIP\.INVALID|already.*(?:added|associated|linked)", text, re.I))
+            return False
 
         status, apps = call("GET", "/apps?" + urllib.parse.urlencode({"filter[bundleId]": bundle_id, "limit": 1}))
         if status != 200 or not apps.get("data"):
             sys.exit(f"::error::App {bundle_id} not found (HTTP {status})")
         app_id = apps["data"][0]["id"]
 
-        build_id = None
-        for attempt in range(20):
-            status, builds = call("GET", "/builds?" + urllib.parse.urlencode({"filter[app]": app_id, "filter[version]": build_number, "sort": "-uploadedDate", "limit": 5}))
-            if status == 200 and builds.get("data"):
-                item = builds["data"][0]
-                state = (item.get("attributes") or {}).get("processingState", "")
-                if state in ("FAILED", "INVALID"):
-                    sys.exit(f"::error::Build {build_number} processing failed (state={state})")
-                if state == "VALID":
-                    build_id = item["id"]
-                    break
-                print(f"Build {build_number} is still {state or 'processing'} (attempt {attempt + 1}/20)...")
-            time.sleep(15)
-        if not build_id:
-            sys.exit(f"::error::Build {build_number} did not reach VALID state in App Store Connect")
+        build_id, build_attrs = find_build()
+        b_st, b_full = call("GET", f"/builds/{build_id}")
+        if b_st == 200 and isinstance(b_full.get("data"), dict):
+            build_attrs = b_full["data"].get("attributes") or build_attrs
+        d_st, beta_attrs = read_beta_detail(build_id)
+        print(
+            f"Build {build_number} status: processingState={build_attrs.get('processingState')}, "
+            f"expired={build_attrs.get('expired')}, usesNonExemptEncryption={build_attrs.get('usesNonExemptEncryption')}, "
+            f"internalBuildState={beta_attrs.get('internalBuildState')}, externalBuildState={beta_attrs.get('externalBuildState')} "
+            f"(buildGet={b_st}, betaDetail={d_st})"
+        )
 
-        status, groups = call("GET", f"/apps/{app_id}/betaGroups?limit=200")
+        if build_attrs.get("usesNonExemptEncryption") is None:
+            p_st, p_body = call("PATCH", f"/builds/{build_id}", {
+                "data": {"id": build_id, "type": "builds", "attributes": {"usesNonExemptEncryption": False}}
+            })
+            print(f"Patched usesNonExemptEncryption=False (HTTP {p_st}): {short_err(p_body) if p_st >= 400 else 'ok'}")
+
+        internal_state = beta_attrs.get("internalBuildState")
+        for _ in range(8):
+            if internal_state != "PROCESSING":
+                break
+            print(f"Waiting for internalBuildState to leave PROCESSING ({internal_state})...")
+            time.sleep(10)
+            _, beta_attrs = read_beta_detail(build_id)
+            internal_state = beta_attrs.get("internalBuildState")
+
+        g_query = urllib.parse.urlencode({"filter[app]": app_id, "fields[betaGroups]": "name,isInternalGroup,hasAccessToAllBuilds", "limit": 200})
+        status, groups = call("GET", f"/betaGroups?{g_query}")
         if status != 200:
-            sys.exit(f"::error::Could not list TestFlight groups (HTTP {status})")
-        chosen = [group for group in groups.get("data", [])
-                  if (not wanted or group["attributes"]["name"] in wanted) and not group["attributes"].get("hasAccessToAllBuilds")]
-        missing = wanted - {group["attributes"]["name"] for group in groups.get("data", [])}
+            status, groups = call("GET", f"/apps/{app_id}/betaGroups?limit=200")
+        if status != 200:
+            sys.exit(f"::error::Could not list TestFlight groups (HTTP {status}): {short_err(groups)}")
+
+        all_groups = groups.get("data", [])
+        matched = [g for g in all_groups if not wanted or g["attributes"]["name"] in wanted]
+        missing = wanted - {g["attributes"]["name"] for g in all_groups}
         if missing:
             print(f"::warning::TestFlight groups not found: {', '.join(sorted(missing))}")
-        if not chosen:
-            print("No TestFlight group needs this build added.")
-            sys.exit(0)
 
-        # Apple's relationship endpoint can lag briefly behind GET /builds (returning 404/5xx right after VALID).
-        waits = (10, 15, 20, 30, 30, 30, 30, 45, 45, 60, 60, 60)
-        for attempt in range(len(waits) + 1):
-            status, body = call("POST", f"/builds/{build_id}/relationships/betaGroups",
-                                {"data": [{"type": "betaGroups", "id": group["id"]} for group in chosen]})
-            if status in (200, 204):
-                break
-            if status in (404, 429, 500, 502, 503, 504) and attempt < len(waits):
-                print(f"Adding build {build_number} to groups returned HTTP {status}, retrying in {waits[attempt]}s ({attempt + 1}/{len(waits)})...")
-                time.sleep(waits[attempt])
-                if status == 404:
-                    b_status, b_res = call("GET", "/builds?" + urllib.parse.urlencode({"filter[app]": app_id, "filter[version]": build_number, "sort": "-uploadedDate", "limit": 5}))
-                    if b_status == 200 and b_res.get("data"):
-                        refreshed = b_res["data"][0]["id"]
-                        if refreshed != build_id:
-                            print(f"Refreshed build_id from {build_id} to {refreshed}")
-                            build_id = refreshed
+        auto_groups = [g for g in matched if g["attributes"].get("hasAccessToAllBuilds")]
+        chosen = [g for g in matched if not g["attributes"].get("hasAccessToAllBuilds")]
+        if auto_groups:
+            print("Already covered by hasAccessToAllBuilds: " + ", ".join(
+                f"{g['attributes']['name']} ({'internal' if g['attributes'].get('isInternalGroup') else 'external'})"
+                for g in auto_groups
+            ))
+        if chosen:
+            print("Target explicit groups: " + ", ".join(
+                f"{g['attributes']['name']} ({'internal' if g['attributes'].get('isInternalGroup') else 'external'})"
+                for g in chosen
+            ))
+
+        linked = []
+        waits = (10, 15, 20, 30, 30, 45, 60)
+        for group in chosen:
+            g_id = group["id"]
+            g_name = group["attributes"]["name"]
+            ex_st, ex_res = call("GET", f"/betaGroups/{g_id}/relationships/builds?limit=200")
+            if ex_st == 200 and any(item.get("id") == build_id for item in (ex_res.get("data") or [])):
+                print(f"Build {build_number} already in group {g_name}")
+                linked.append(g_name)
                 continue
-            sys.exit(f"::error::Could not add build {build_number} to groups (HTTP {status}): {json.dumps(body)[:500]}")
-        print(f"Build {build_number} added to: {', '.join(group['attributes']['name'] for group in chosen)}")
 
-        if any(not group["attributes"].get("isInternalGroup") for group in chosen):
-            for attempt in range(4):
-                status, body = call("POST", "/betaAppReviewSubmissions",
-                                    {"data": {"type": "betaAppReviewSubmissions", "relationships": {"build": {"data": {"type": "builds", "id": build_id}}}}})
-                if status in (200, 201):
-                    print("Submitted for TestFlight beta review (external groups).")
+            added = False
+            for attempt in range(len(waits) + 1):
+                status, body = call("POST", f"/betaGroups/{g_id}/relationships/builds",
+                                    {"data": [{"type": "builds", "id": build_id}]})
+                if is_ok_or_linked(status, body):
+                    added = True
                     break
-                if status == 409:
-                    print("Beta review submission already exists for this build.")
-                    break
-                if status in (404, 429, 500, 502, 503, 504) and attempt < 3:
-                    time.sleep(15)
+
+                fb_status, fb_body = (None, None)
+                if status in (403, 404):
+                    fb_status, fb_body = call("POST", f"/builds/{build_id}/relationships/betaGroups",
+                                              {"data": [{"type": "betaGroups", "id": g_id}]})
+                    if is_ok_or_linked(fb_status, fb_body):
+                        added = True
+                        break
+
+                retryable = {404, 429, 500, 502, 503, 504}
+                if (status in retryable or fb_status in retryable) and attempt < len(waits):
+                    fb_info = f"; fallback HTTP {fb_status} ({short_err(fb_body)})" if fb_status is not None else ""
+                    print(
+                        f"Adding build {build_number} to group '{g_name}' failed: "
+                        f"primary HTTP {status} ({short_err(body)}){fb_info}; retrying in {waits[attempt]}s ({attempt + 1}/{len(waits)})..."
+                    )
+                    time.sleep(waits[attempt])
+                    if status == 404 or fb_status == 404:
+                        q_st, q_res = query_build_once()
+                        q_data = q_res.get("data") if isinstance(q_res, dict) else None
+                        if q_st == 200 and q_data:
+                            refreshed = q_data[0]["id"]
+                            if refreshed != build_id:
+                                print(f"Refreshed build_id from query ({build_id[:8]} -> {refreshed[:8]})")
+                                build_id = refreshed
+                        else:
+                            print(f"Build lookup during 404 retry returned HTTP {q_st}, data_count={len(q_data or [])}")
                     continue
-                print(f"::warning::Beta review submission failed (HTTP {status}): {json.dumps(body)[:500]}")
-                break
+
+                fb_info = f"; fallback HTTP {fb_status}: {json.dumps(fb_body)[:300]}" if fb_status is not None else ""
+                sys.exit(f"::error::Could not add build {build_number} to group '{g_name}' (HTTP {status}: {json.dumps(body)[:300]}{fb_info})")
+
+            if added:
+                linked.append(g_name)
+
+        summary_names = linked + [f"{g['attributes']['name']} (all-builds)" for g in auto_groups]
+        if summary_names:
+            print(f"Build {build_number} added to: {', '.join(summary_names)}")
+        else:
+            print("No TestFlight group matched for this build.")
+
+        if any(not g["attributes"].get("isInternalGroup") for g in chosen + auto_groups):
+            _, beta_attrs = read_beta_detail(build_id)
+            external_state = beta_attrs.get("externalBuildState")
+            if external_state == "READY_FOR_BETA_SUBMISSION":
+                for attempt in range(4):
+                    status, body = call("POST", "/betaAppReviewSubmissions",
+                                        {"data": {"type": "betaAppReviewSubmissions", "relationships": {"build": {"data": {"type": "builds", "id": build_id}}}}})
+                    if status in (200, 201):
+                        print("Submitted for TestFlight beta review (external groups).")
+                        break
+                    if status == 409:
+                        print("Beta review submission already exists for this build.")
+                        break
+                    if status in (404, 429, 500, 502, 503, 504) and attempt < 3:
+                        time.sleep(15)
+                        continue
+                    print(f"::warning::Beta review submission failed (HTTP {status}): {json.dumps(body)[:500]}")
+                    break
+            else:
+                print(f"Skipping beta review submission (externalBuildState={external_state})")
         PY
         rm -rf "$RUNNER_TEMP/asc-venv"
     - name: Encrypt failure diagnostics
@@ -348,7 +481,7 @@ jobs:
         retention-days: 1
         if-no-files-found: ignore
     - name: Remove private build material
-      if: always()
+      if: ${{ always() && inputs.existing_build_number == '' && (inputs.upload_testflight || inputs.ui_preview) }}
       run: |
         set +e
         security delete-keychain "$RUNNER_TEMP/native-signing.keychain-db" >/dev/null 2>&1
