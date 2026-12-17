@@ -1,0 +1,174 @@
+name: Windows Store build (MSIX / AppX)
+run-name: Windows Store · ${{ inputs.source_sha }}
+
+'on':
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full reviewed commit SHA in the private ZaiDrama repository
+        type: string
+        required: true
+      mode:
+        description: Validate a reviewed commit (qa) or build from private main (release)
+        type: choice
+        options: [qa, release]
+        default: release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-store-${{ inputs.mode }}
+  cancel-in-progress: false
+
+jobs:
+  win-store:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    environment: appstore
+    timeout-minutes: 45
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      MODE: ${{ inputs.mode }}
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate request
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$MODE" == qa || "$MODE" == release ]]
+
+      - name: Fetch reviewed private source (frontend + desktop/electron + shared browser-scripts)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: z55183980-gif/zaidrama
+          ref: ${{ inputs.mode == 'release' && 'refs/heads/main' || inputs.source_sha }}
+          path: private-source
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /frontend/
+            /schemas/
+            /tests/fixtures/film_ir/
+            /desktop/electron/
+            /desktop/shared/browser-scripts/
+
+      - name: Verify source SHA and read version
+        working-directory: private-source
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ]]; then
+            echo '::error::Source SHA mismatch. Release must match current private main.'
+            exit 1
+          fi
+          version="$(node -p 'require("./desktop/electron/package.json").version')"
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]]
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          fe_version="$(node -p 'require("./frontend/package.json").version')"
+          echo "FE_VERSION=$fe_version" >> "$GITHUB_ENV"
+          if [[ -f desktop/electron/scripts/pack-web-bundle.mjs ]]; then
+            echo "HAS_WEB_BUNDLE=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_WEB_BUNDLE=false" >> "$GITHUB_ENV"
+          fi
+          echo "Building ZaiDrama Microsoft Store AppX v${version} (${SOURCE_SHA})"
+
+      - name: Setup Node.js 22 and pnpm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@12 --activate
+
+      - name: Build bundled frontend web assets (frontend/dist)
+        if: env.HAS_WEB_BUNDLE == 'true'
+        working-directory: private-source/frontend
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+          test -f dist/index.html
+
+      - name: Install dependencies, typecheck, and run Vitest
+        working-directory: private-source/desktop/electron
+        env:
+          # Avoid GitHub windows-latest 8.3 short-name RUNNER~1 in default TEMP/TMP,
+          # which differs from fs.realpathSync canonical path in path-safety tests.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm build
+          if [[ "${HAS_WEB_BUNDLE:-false}" == "true" ]]; then
+            meta_flags=()
+            if grep -q -- '--require-content-key' scripts/pack-web-bundle.mjs; then
+              meta_flags+=(--require-content-key)
+            fi
+            if grep -q -- '--require-source-committed-at' scripts/pack-web-bundle.mjs; then
+              meta_flags+=(--require-source-committed-at)
+            fi
+            node scripts/pack-web-bundle.mjs \
+              --dist ../../frontend/dist \
+              --out-dir "$RUNNER_TEMP/web-bundle-meta" \
+              --bundle-id "${FE_VERSION}-${SOURCE_SHA:0:8}" \
+              --version "$FE_VERSION" \
+              --min-shell-version "$APP_VERSION" \
+              "${meta_flags[@]}" \
+              --unsigned \
+              --write-meta
+          fi
+
+      - name: Build unsigned Microsoft Store AppX package and verify AppxManifest
+        working-directory: private-source/desktop/electron
+        run: |
+          set -euo pipefail
+          unset CSC_LINK CSC_KEY_PASSWORD WIN_CSC_LINK WIN_CSC_KEY_PASSWORD || true
+          APPX_FILE="ZaiDrama-Store-${APP_VERSION}-x64.appx"
+          pnpm run pack:win:store
+          test -f "release/${APPX_FILE}"
+          (
+            cd release
+            sha256sum "$APPX_FILE" > "${APPX_FILE}.sha256"
+            sha256sum --check "${APPX_FILE}.sha256"
+          )
+          python - <<'PY'
+          import os, sys, zipfile
+          appx_path = os.path.join("release", f"ZaiDrama-Store-{os.environ['APP_VERSION']}-x64.appx")
+          expected_ver = f"{os.environ['APP_VERSION']}.0"
+          with zipfile.ZipFile(appx_path, "r") as zf:
+              names = set(zf.namelist())
+              assert "AppxManifest.xml" in names, "Missing AppxManifest.xml"
+              manifest = zf.read("AppxManifest.xml").decode("utf-8")
+              assert expected_ver in manifest, f"Missing expected version {expected_ver}"
+              assert "runFullTrust" in manifest, "Missing runFullTrust capability"
+              assert 'Name="zaidrama"' in manifest, "Missing zaidrama protocol declaration"
+              assert "app/resources/web/index.html" in names, "Missing bundled frontend web/index.html"
+              for icon in ("assets/StoreLogo.png", "assets/Square44x44Logo.png", "assets/Square150x150Logo.png", "assets/Wide310x150Logo.png"):
+                  assert icon in names, f"Missing Store icon {icon}"
+              print("Verified AppxManifest.xml and Store package contents successfully.")
+          PY
+          ls -lh "release/${APPX_FILE}"*
+
+      - name: Upload Microsoft Store AppX package artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: electron-win-store-${{ inputs.mode }}-${{ inputs.source_sha }}
+          retention-days: 7
+          path: |
+            private-source/desktop/electron/release/ZaiDrama-Store-*-x64.appx
+            private-source/desktop/electron/release/ZaiDrama-Store-*-x64.appx.sha256
+          if-no-files-found: error
+
+      - name: Cleanup private source checkout
+        if: always()
+        run: rm -rf "$GITHUB_WORKSPACE/private-source"
