@@ -306,13 +306,53 @@ jobs:
                 return st, {}
             return st, res["data"].get("attributes") or {}
 
-        def is_ok_or_linked(st, body):
-            if st in (200, 204):
-                return True
-            if st in (409, 422):
-                text = json.dumps(body)
-                return bool(re.search(r"ENTITY_ERROR\.RELATIONSHIP\.INVALID|already.*(?:added|associated|linked)", text, re.I))
-            return False
+        def read_build_groups(bid):
+            q = urllib.parse.urlencode({
+                "include": "betaGroups,preReleaseVersion",
+                "fields[betaGroups]": "name,isInternalGroup,hasAccessToAllBuilds",
+            })
+            st, res = call("GET", f"/builds/{bid}?{q}")
+            if st != 200 or not isinstance(res, dict):
+                return st, None, {}
+            pre_rel = None
+            linked_groups = {}
+            for inc in res.get("included") or []:
+                if not isinstance(inc, dict):
+                    continue
+                inc_type = inc.get("type")
+                attrs = inc.get("attributes") or {}
+                if inc_type == "preReleaseVersions":
+                    pre_rel = attrs.get("version")
+                elif inc_type == "betaGroups" and inc.get("id"):
+                    linked_groups[inc["id"]] = attrs.get("name") or inc["id"]
+            return st, pre_rel, linked_groups
+
+        def group_has_build(gid, bid):
+            st, res = call("GET", f"/betaGroups/{gid}/relationships/builds?limit=200")
+            if st != 200 or not isinstance(res, dict):
+                return False, None, None
+            items = res.get("data") or []
+            total = ((res.get("meta") or {}).get("paging") or {}).get("total")
+            present = any(item.get("id") == bid for item in items if isinstance(item, dict))
+            return present, len(items), total
+
+        def group_tester_count(gid):
+            st, res = call("GET", f"/betaGroups/{gid}/betaTesters?limit=1")
+            if st != 200 or not isinstance(res, dict):
+                return None
+            total = ((res.get("meta") or {}).get("paging") or {}).get("total")
+            if total is not None:
+                return total
+            return len(res.get("data") or [])
+
+        def verify_in_group(gid, bid):
+            _, _, bg_map = read_build_groups(bid)
+            if gid in bg_map:
+                return True, "build-include"
+            present, _, _ = group_has_build(gid, bid)
+            if present:
+                return True, "group-builds"
+            return False, "absent"
 
         status, apps = call("GET", "/apps?" + urllib.parse.urlencode({"filter[bundleId]": bundle_id, "limit": 1}))
         if status != 200 or not apps.get("data"):
@@ -324,11 +364,17 @@ jobs:
         if b_st == 200 and isinstance(b_full.get("data"), dict):
             build_attrs = b_full["data"].get("attributes") or build_attrs
         d_st, beta_attrs = read_beta_detail(build_id)
+        bg_st, pre_rel_ver, initial_linked_groups = read_build_groups(build_id)
         print(
-            f"Build {build_number} status: processingState={build_attrs.get('processingState')}, "
+            f"Build {build_number} (version={pre_rel_ver}) status: processingState={build_attrs.get('processingState')}, "
             f"expired={build_attrs.get('expired')}, usesNonExemptEncryption={build_attrs.get('usesNonExemptEncryption')}, "
-            f"internalBuildState={beta_attrs.get('internalBuildState')}, externalBuildState={beta_attrs.get('externalBuildState')} "
-            f"(buildGet={b_st}, betaDetail={d_st})"
+            f"internalBuildState={beta_attrs.get('internalBuildState')}, externalBuildState={beta_attrs.get('externalBuildState')}, "
+            f"autoNotifyEnabled={beta_attrs.get('autoNotifyEnabled')} "
+            f"(buildGet={b_st}, betaDetail={d_st}, buildInclude={bg_st})"
+        )
+        print(
+            "Initial betaGroups from build endpoint: "
+            + (", ".join(sorted(initial_linked_groups.values())) if initial_linked_groups else "(none)")
         )
 
         if build_attrs.get("usesNonExemptEncryption") is None:
@@ -354,6 +400,17 @@ jobs:
             sys.exit(f"::error::Could not list TestFlight groups (HTTP {status}): {short_err(groups)}")
 
         all_groups = groups.get("data", [])
+        print(f"Found {len(all_groups)} TestFlight group(s):")
+        for g in all_groups:
+            ga = g.get("attributes") or {}
+            g_kind = "internal" if ga.get("isInternalGroup") else "external"
+            g_present, g_fetched, g_total = group_has_build(g["id"], build_id)
+            g_testers = group_tester_count(g["id"])
+            print(
+                f"  - {ga.get('name')} ({g_kind}, hasAccessToAllBuilds={ga.get('hasAccessToAllBuilds')}, "
+                f"testers={g_testers}, hasBuild={g_present}, buildsFetched={g_fetched}, buildsTotal={g_total})"
+            )
+
         matched = [g for g in all_groups if not wanted or g["attributes"]["name"] in wanted]
         missing = wanted - {g["attributes"]["name"] for g in all_groups}
         if missing:
@@ -377,9 +434,8 @@ jobs:
         for group in chosen:
             g_id = group["id"]
             g_name = group["attributes"]["name"]
-            ex_st, ex_res = call("GET", f"/betaGroups/{g_id}/relationships/builds?limit=200")
-            if ex_st == 200 and any(item.get("id") == build_id for item in (ex_res.get("data") or [])):
-                print(f"Build {build_number} already in group {g_name}")
+            if g_id in initial_linked_groups or group_has_build(g_id, build_id)[0]:
+                print(f"Build {build_number} already verified in group '{g_name}'")
                 linked.append(g_name)
                 continue
 
@@ -387,17 +443,35 @@ jobs:
             for attempt in range(len(waits) + 1):
                 status, body = call("POST", f"/betaGroups/{g_id}/relationships/builds",
                                     {"data": [{"type": "builds", "id": build_id}]})
-                if is_ok_or_linked(status, body):
+                if status in (200, 204):
+                    print(f"Linked build {build_number} to '{g_name}' via primary (HTTP {status})")
                     added = True
                     break
 
+                print(f"Primary POST /betaGroups/.../relationships/builds for '{g_name}' returned HTTP {status}: {short_err(body)}")
+
                 fb_status, fb_body = (None, None)
-                if status in (403, 404):
-                    fb_status, fb_body = call("POST", f"/builds/{build_id}/relationships/betaGroups",
-                                              {"data": [{"type": "betaGroups", "id": g_id}]})
-                    if is_ok_or_linked(fb_status, fb_body):
+                if status in (403, 404, 409, 422):
+                    present, source = verify_in_group(g_id, build_id)
+                    if present:
+                        print(f"Build {build_number} verified already linked in '{g_name}' via {source}")
                         added = True
                         break
+
+                    fb_status, fb_body = call("POST", f"/builds/{build_id}/relationships/betaGroups",
+                                              {"data": [{"type": "betaGroups", "id": g_id}]})
+                    if fb_status in (200, 204):
+                        print(f"Linked build {build_number} to '{g_name}' via fallback (HTTP {fb_status})")
+                        added = True
+                        break
+
+                    print(f"Fallback POST /builds/.../relationships/betaGroups for '{g_name}' returned HTTP {fb_status}: {short_err(fb_body)}")
+                    if fb_status in (409, 422):
+                        present, source = verify_in_group(g_id, build_id)
+                        if present:
+                            print(f"Build {build_number} verified already linked in '{g_name}' via {source}")
+                            added = True
+                            break
 
                 retryable = {404, 429, 500, 502, 503, 504}
                 if (status in retryable or fb_status in retryable) and attempt < len(waits):
@@ -424,6 +498,31 @@ jobs:
 
             if added:
                 linked.append(g_name)
+
+        _, final_pre_rel_ver, final_linked_groups = read_build_groups(build_id)
+        print(
+            f"Verified build {build_number} (version={final_pre_rel_ver}) betaGroups from build endpoint: "
+            + (f"[{', '.join(sorted(final_linked_groups.values()))}]" if final_linked_groups else "[]")
+        )
+        missing_verified = []
+        for group in chosen:
+            g_id = group["id"]
+            g_name = group["attributes"]["name"]
+            g_present, g_fetched, g_total = group_has_build(g_id, build_id)
+            print(
+                f"Verified group '{g_name}' contains build {build_number}: {g_present} "
+                f"(group builds fetched={g_fetched}, total={g_total})"
+            )
+            if not g_present and g_id not in final_linked_groups:
+                missing_verified.append(g_name)
+        _, final_beta_attrs = read_beta_detail(build_id)
+        print(
+            f"Final betaDetail: internalBuildState={final_beta_attrs.get('internalBuildState')}, "
+            f"externalBuildState={final_beta_attrs.get('externalBuildState')}, "
+            f"autoNotifyEnabled={final_beta_attrs.get('autoNotifyEnabled')}"
+        )
+        if missing_verified:
+            sys.exit(f"::error::Build {build_number} was not verified in group(s): {', '.join(missing_verified)}")
 
         summary_names = linked + [f"{g['attributes']['name']} (all-builds)" for g in auto_groups]
         if summary_names:
